@@ -1,6 +1,6 @@
 # Unexplainable Plasma Proteome
 
-This repository contains all code and data needed to reproduce the analyses presented in our correspondence letter examining Olink Explore plasma protein measurements with low variance explainability.
+This repository contains all code and data needed to reproduce the analyses presented in our Brief Communication examining Olink Explore plasma protein measurements with low variance explainability.
 
 ## Overview
 
