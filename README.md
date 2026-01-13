@@ -26,6 +26,7 @@ The complete list of 96 proteins is available in the supplementary materials of 
 ├── scripts/           # Analysis scripts (R and Python)
 ├── README.md          # This file
 └── LICENSE            # License information
+└── METHODS.md            # Description of Methods
 ```
 
 ## Scripts
