@@ -12,12 +12,23 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-# Try to import fisher_exact for contingency table testing; mark availability
+# Try to import statistical functions for testing; mark availability
 try:
     from scipy.stats import fisher_exact
     FISHER_AVAILABLE = True
 except Exception:
     FISHER_AVAILABLE = False
+
+try:
+    from scipy.stats import false_discovery_control
+    FDR_AVAILABLE = True
+except Exception:
+    # Fallback for older scipy versions
+    try:
+        from statsmodels.stats.multitest import multipletests
+        FDR_AVAILABLE = "statsmodels"
+    except Exception:
+        FDR_AVAILABLE = False
 
 # --- helpers -----------------------------------------------------------------
 
@@ -799,7 +810,7 @@ def main():
     annotations = [
         ("in_gtex", "Any GTEx tissue", "bool"),
         ("gtex_n_tissues", "Number of GTEx tissues", "numeric"),
-        ("in_plasma_evidence", "Plasma evidence (MS or canonical)", "bool"),
+        ("in_plasma_evidence", "Plasma Peptide Atlas detection (MS mapping or canonical)", "bool"),
         ("pqtl_plasma_niu", "plasma pQTL (niu)", "bool"),
         ("pqtl_plasma_suhr", "plasma pQTL (suhr 2024)", "bool"),
         ("pqtl_plasma_suhr_2025", "plasma pQTL (suhr 2025)", "bool"),
@@ -834,8 +845,49 @@ def main():
         except Exception:
             return None
 
+    def apply_fdr_correction(p_values):
+        """
+        Apply Benjamini-Hochberg FDR correction to a list of p-values.
+        Returns adjusted p-values or None if correction not available.
+        """
+        if not p_values or not FDR_AVAILABLE:
+            return None
+        
+        # Filter out None values and track indices
+        valid_pvals = []
+        valid_indices = []
+        for i, pval in enumerate(p_values):
+            if pval is not None and not np.isnan(pval):
+                valid_pvals.append(pval)
+                valid_indices.append(i)
+        
+        if not valid_pvals:
+            return None
+        
+        # Apply FDR correction
+        try:
+            if FDR_AVAILABLE == "statsmodels":
+                from statsmodels.stats.multitest import multipletests
+                _, adj_pvals, _, _ = multipletests(valid_pvals, method='fdr_bh')
+            else:
+                # Use scipy's false_discovery_control (newer method)
+                from scipy.stats import false_discovery_control
+                adj_pvals = false_discovery_control(valid_pvals, method='bh')
+            
+            # Reconstruct full array with None for invalid entries
+            result = [None] * len(p_values)
+            for i, adj_p in zip(valid_indices, adj_pvals):
+                result[i] = adj_p
+            return result
+        except Exception:
+            return None
+
     # Print a short summary comparing proportions in the core set vs other proteins
     print("\nProportion summary (core_all_true=True) vs (others):")
+    
+    # Collect all p-values for FDR correction
+    all_pvalues_bool = []
+    
     for col, desc, col_type in annotations:
         if col not in df.columns:
             continue
@@ -845,7 +897,7 @@ def main():
             core_mean = core_vals.mean() if len(core_vals)>0 else np.nan
             other_mean = other_vals.mean() if len(other_vals)>0 else np.nan
             print(f"- {desc}: mean (core)={core_mean:.3f}, mean (other)={other_mean:.3f}  (n_core={len(core_vals)}, n_other={len(other_vals)})")
-            report_rows.append((col, desc, core_mean, other_mean, len(core_vals), len(other_vals), None))
+            report_rows.append((col, desc, core_mean, other_mean, len(core_vals), len(other_vals), None, None))
         else:
             core_pos = df.loc[core_mask, col].sum()
             core_n = core_mask.sum()
@@ -856,20 +908,67 @@ def main():
             fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos)
             pval = fisher["p_value"] if fisher else None
             orr = fisher["odds_ratio"] if fisher else None
-            print(f"- {desc}: prop(core)={core_prop:.3f} ({core_pos}/{core_n}), prop(other)={other_prop:.3f} ({other_pos}/{other_n})"
-                  + (f", OR={orr:.3g}, p={pval:.3g}" if fisher else ""))
-            report_rows.append((col, desc, core_prop, other_prop, core_n, other_n, {"odds_ratio": orr, "p_value": pval}))
+            all_pvalues_bool.append(pval)
+            report_rows.append((col, desc, core_prop, other_prop, core_n, other_n, {"odds_ratio": orr, "p_value": pval}, None))
+    
+    # Apply FDR correction to boolean annotations
+    adj_pvals_bool = apply_fdr_correction(all_pvalues_bool)
+    
+    # Update report rows with adjusted p-values and print
+    bool_idx = 0
+    for i, (col, desc, *rest) in enumerate(report_rows):
+        # Check if this is a numeric row (rest[4] is None) or boolean row (rest[4] is a dict)
+        if len(rest) >= 6 and not isinstance(rest[4], dict):  # numeric
+            continue
+        if adj_pvals_bool:
+            report_rows[i] = (col, desc, rest[0], rest[1], rest[2], rest[3], rest[4], adj_pvals_bool[bool_idx])
+        pval = rest[4]["p_value"] if rest[4] else None
+        orr = rest[4]["odds_ratio"] if rest[4] else None
+        p_adj = adj_pvals_bool[bool_idx] if adj_pvals_bool else None
+        orr_str = f"{orr:.3g}" if orr is not None else "nan"
+        pval_str = f"{pval:.3g}" if pval is not None else "nan"
+        p_adj_str = f"{p_adj:.3g}" if p_adj is not None else "nan"
+        print(f"- {desc}: prop(core)={rest[0]:.3f} ({int(rest[0]*rest[2])}/{rest[2]}), prop(other)={rest[1]:.3f} ({int(rest[1]*rest[3])}/{rest[3]}), OR={orr_str}, p={pval_str}, p_adj={p_adj_str}")
+        bool_idx += 1
 
     # GTEx tissue-specific summary
     all_tissues = sorted({t for tissues in gtex_lookup if tissues for t in tissues})
     if all_tissues:
         print("\nGTEx tissue-specific presence (sorted by total hits):")
         tissue_stats = []
+        tissue_pvals = []
         core_n = core_mask.sum()
         other_n = other_mask.sum()
         gtex_core = gtex_lookup[core_mask]
         gtex_other = gtex_lookup[other_mask]
+        
+        # Track which tissues have been combined into Reproductive
+        skip_tissues = set()
+        
         for tissue in all_tissues:
+            # Combine Male and Female into Reproductive
+            if tissue in ["Male", "Female"]:
+                if "Reproductive" not in skip_tissues:
+                    # First time seeing Male or Female - create combined Reproductive category
+                    core_pos = gtex_core.apply(lambda s: "Male" in s or "Female" in s).sum()
+                    other_pos = gtex_other.apply(lambda s: "Male" in s or "Female" in s).sum()
+                    total_pos = core_pos + other_pos
+                    if total_pos > 0:
+                        core_prop = (core_pos / core_n) if core_n else np.nan
+                        other_prop = (other_pos / other_n) if other_n else np.nan
+                        fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos) if core_n and other_n else None
+                        orr = fisher["odds_ratio"] if fisher else None
+                        pval = fisher["p_value"] if fisher else None
+                        tissue_pvals.append(pval)
+                        tissue_stats.append((total_pos, "Reproductive", core_pos, other_pos, core_prop, other_prop, orr, pval))
+                    skip_tissues.add("Reproductive")
+                    skip_tissues.add("Male")
+                    skip_tissues.add("Female")
+                continue
+            
+            if tissue in skip_tissues:
+                continue
+            
             core_pos = gtex_core.apply(lambda s, tissue=tissue: tissue in s).sum()
             other_pos = gtex_other.apply(lambda s, tissue=tissue: tissue in s).sum()
             total_pos = core_pos + other_pos
@@ -880,13 +979,23 @@ def main():
             fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos) if core_n and other_n else None
             orr = fisher["odds_ratio"] if fisher else None
             pval = fisher["p_value"] if fisher else None
+            tissue_pvals.append(pval)
             tissue_stats.append((total_pos, tissue, core_pos, other_pos, core_prop, other_prop, orr, pval))
-        for _, tissue, core_pos, other_pos, core_prop, other_prop, orr, pval in sorted(tissue_stats, reverse=True):
+        
+        # Apply FDR correction
+        tissue_adj_pvals = apply_fdr_correction(tissue_pvals)
+        
+        # Print with adjusted p-values
+        for idx, (_, tissue, core_pos, other_pos, core_prop, other_prop, orr, pval) in enumerate(sorted(tissue_stats, reverse=True)):
             core_prop_str = f"{core_prop:.3f}" if not np.isnan(core_prop) else "nan"
             other_prop_str = f"{other_prop:.3f}" if not np.isnan(other_prop) else "nan"
             orr_str = f"{orr:.3g}" if orr is not None else "nan"
             pval_str = f"{pval:.3g}" if pval is not None else "nan"
-            print(f"  - {tissue}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}")
+            # Find the index in the original sorted list for adj_pval
+            original_idx = next(i for i, (_, t, *_) in enumerate(tissue_stats) if t == tissue)
+            p_adj = tissue_adj_pvals[original_idx] if tissue_adj_pvals else None
+            p_adj_str = f"{p_adj:.3g}" if p_adj is not None else "nan"
+            print(f"  - {tissue}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}, p_adj={p_adj_str}")
 
     # HPA protein class-specific summary
     if protein_classes_by_id:
@@ -896,6 +1005,7 @@ def main():
             all_classes.update(classes_set)
         
         class_stats = []
+        class_pvals = []
         core_n = core_mask.sum()
         other_n = other_mask.sum()
         core_classes = df.loc[core_mask, "hpa_protein_classes"]
@@ -912,15 +1022,23 @@ def main():
             fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos) if core_n and other_n else None
             orr = fisher["odds_ratio"] if fisher else None
             pval = fisher["p_value"] if fisher else None
+            class_pvals.append(pval)
             class_stats.append((total_pos, pclass, core_pos, other_pos, core_prop, other_prop, orr, pval))
         
+        # Apply FDR correction
+        class_adj_pvals = apply_fdr_correction(class_pvals)
+        
         # Show top 30 classes by total count
-        for _, pclass, core_pos, other_pos, core_prop, other_prop, orr, pval in sorted(class_stats, reverse=True)[:30]:
+        for idx, (_, pclass, core_pos, other_pos, core_prop, other_prop, orr, pval) in enumerate(sorted(class_stats, reverse=True)[:30]):
             core_prop_str = f"{core_prop:.3f}" if not np.isnan(core_prop) else "nan"
             other_prop_str = f"{other_prop:.3f}" if not np.isnan(other_prop) else "nan"
             orr_str = f"{orr:.3g}" if orr is not None else "nan"
             pval_str = f"{pval:.3g}" if pval is not None else "nan"
-            print(f"  - {pclass}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}")
+            # Find original index for adj_pval
+            original_idx = next(i for i, (_, pc, *_) in enumerate(class_stats) if pc == pclass)
+            p_adj = class_adj_pvals[original_idx] if class_adj_pvals else None
+            p_adj_str = f"{p_adj:.3g}" if p_adj is not None else "nan"
+            print(f"  - {pclass}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}, p_adj={p_adj_str}")
 
     # HPA secretome function enrichment
     if secretome_function_by_id:
@@ -930,6 +1048,7 @@ def main():
             all_functions.update(functions_set)
         
         function_stats = []
+        function_pvals = []
         core_n = core_mask.sum()
         other_n = other_mask.sum()
         core_functions = df.loc[core_mask, "hpa_secretome_function"]
@@ -946,14 +1065,22 @@ def main():
             fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos) if core_n and other_n else None
             orr = fisher["odds_ratio"] if fisher else None
             pval = fisher["p_value"] if fisher else None
+            function_pvals.append(pval)
             function_stats.append((total_pos, func, core_pos, other_pos, core_prop, other_prop, orr, pval))
         
-        for _, func, core_pos, other_pos, core_prop, other_prop, orr, pval in sorted(function_stats, reverse=True):
+        # Apply FDR correction
+        function_adj_pvals = apply_fdr_correction(function_pvals)
+        
+        for idx, (_, func, core_pos, other_pos, core_prop, other_prop, orr, pval) in enumerate(sorted(function_stats, reverse=True)):
             core_prop_str = f"{core_prop:.3f}" if not np.isnan(core_prop) else "nan"
             other_prop_str = f"{other_prop:.3f}" if not np.isnan(other_prop) else "nan"
             orr_str = f"{orr:.3g}" if orr is not None else "nan"
             pval_str = f"{pval:.3g}" if pval is not None else "nan"
-            print(f"  - {func}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}")
+            # Find original index for adj_pval
+            original_idx = next(i for i, (_, f, *_) in enumerate(function_stats) if f == func)
+            p_adj = function_adj_pvals[original_idx] if function_adj_pvals else None
+            p_adj_str = f"{p_adj:.3g}" if p_adj is not None else "nan"
+            print(f"  - {func}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}, p_adj={p_adj_str}")
 
     # ----------------------------
     # Save annotated file back to data directory
