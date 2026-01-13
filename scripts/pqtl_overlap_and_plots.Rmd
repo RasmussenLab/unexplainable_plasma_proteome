@@ -1,0 +1,209 @@
+---
+title: "unexplainable_plasma_proteome"
+output: html_document
+date: "2025-03-31"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      message = FALSE,
+                      warning = FALSE)
+
+library(tidyverse)
+library(ggupset)
+library(VennDiagram)
+library(ggpointdensity)
+library(ggrepel)
+library(ggpubr)
+library(genoppi)
+library(pheatmap)
+library(corrplot)
+library(fgsea)
+library(UpSetR)
+library(grid)
+```
+
+## 1. Collect proteins with published pQTLs
+```{r pqtl-proteins}
+# Sun et al. – combined cohort
+sun_comb <- read.delim("../data/sun_combined_cohort_pqtl.txt")
+sun_comb_prot <- sun_comb %>%
+  filter(log10.p. > -log10(1.7e-11)) %>%
+  pull(Assay.Target) %>% unique() %>% tolower()
+
+# Sun – discovery
+sun_disc <- read.delim("../data/sun_discovery_cohort_pqtl.txt")
+sun_disc_prot <- sun_disc %>%
+  filter(log10.p...discovery. > -log10(1.7e-11)) %>% pull(Assay.Target) %>%
+  unique() %>% tolower()
+
+# Sun – non-EUR
+sun_non_eur <- read.delim("../data/sun_non_eur_pqtl.txt")
+sun_non_eur_prot <- sun_non_eur %>%
+  filter(log10.p. > -log10(1.7e-11)) %>% pull(Assay.Target) %>%
+  unique() %>% tolower()
+
+# Hawkes cis/trans
+hawkes_cis <- read.delim("../data/hawkes_cis_pqtl.txt")
+hawkes_cis_prot <- hawkes_cis %>% pull(PROTEIN) %>% unique() %>% tolower()
+
+hawkes_trans <- read.delim("../data/hawkes_trans_pqtl.txt")
+hawkes_trans_prot <- hawkes_trans %>%
+  filter(P.MARGINAL > -log10(0.05/(1651*2907))) %>%
+  pull(TARGET.PROTEIN) %>% unique() %>% tolower()
+
+# Cai – non-EUR
+cai_non_eur <- read.delim("../data/cai_non_eur_pqtl.txt")
+cai_non_eur_prot <- cai_non_eur %>% pull(Assay) %>% unique() %>% tolower()
+
+# Dhindsa ExWAS
+dhindas_exwas <- read.delim("../data/dhindas_exwas_pqtl_trim.txt")
+dhindas_exwas_prot <- dhindas_exwas %>%
+  filter(p.value < 1e-8) %>% pull(Protein) %>% unique() %>% tolower()
+
+# Final set
+all_prot <- unique(c(
+  sun_comb_prot, sun_disc_prot, sun_non_eur_prot,
+  hawkes_cis_prot, hawkes_trans_prot,
+  cai_non_eur_prot, dhindas_exwas_prot
+))
+```
+
+## 2. Olink metadata & pQTL status
+```{r assay-metadata}
+assay_meta <- read.delim("../data/olink_assay_1013")
+
+olink_exp <- assay_meta$Assay %>% tolower()
+olink_no_pqtl_names <- olink_exp[!olink_exp %in% all_prot]
+
+comb_data <- assay_meta %>%
+  mutate(no_pqtl = tolower(Assay) %in% olink_no_pqtl_names)
+
+olink_no_pqtl <- comb_data %>% filter(no_pqtl)
+```
+
+## 3. Olink–SomaScan correlation & variance
+```{r assay-correlation}
+assay_corr <- read.delim("../data/eldjarn_assay_correlation.txt") %>%
+  filter(!is.na(olink_smpnorm_corr))
+
+comb_data <- comb_data %>%
+  left_join(assay_corr, by = c("UniProt" = "uniprot"))
+
+assay_corr <- assay_corr %>%
+  mutate(no_pqtl = uniprot %in% olink_no_pqtl$UniProt)
+```
+
+## 4. Pietzner variance decomposition
+```{r pietzner}
+prot_conv <- read.delim("../data/pietzner_protein_association.txt") %>%
+  mutate(no_pqtl = UniProt %in% olink_no_pqtl$UniProt) %>%
+  mutate(
+    across(
+      c(
+        Variance.modifiable....,
+        Variance.non.modifiable....,
+        Variance.technical....,
+        Residual...All,
+        Residual...Female,
+        Residual...Male
+      ),
+      ~ suppressWarnings(as.numeric(gsub("%", "", .x)) / 100)
+    )
+  ) %>%
+  mutate(across(where(is.numeric), ~replace_na(.x, 0)))
+
+
+comb_data <- comb_data %>%
+  left_join(prot_conv %>% select(-Assay, -Panel, -no_pqtl))
+```
+
+## 5. Evidence intersection (UpSet plot)
+```{r upset}
+
+
+comb_data <- comb_data %>% mutate(no_corr = abs(olink_smpnorm_corr) < 0.1,
+                     no_var = Residual...All>0.99)
+
+comb_data <- comb_data %>% group_by(Assay) %>% 
+  slice_max(order_by = olink_smpnorm_corr, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+tidy_comb <- comb_data %>%
+  pivot_longer(cols = c(no_pqtl, no_corr, no_var),
+               names_to = "Setname", values_to = "Member") %>%
+  filter(Member) %>%
+  select(-Member) %>%
+  group_by(Assay) %>%
+  summarise(Sets = list(Setname))
+
+
+tidy_comb %>%
+  count(Sets, name = "n") %>%
+  mutate(
+    pct = n / 2923 * 100,
+    label = sprintf("%d (%.1f%%)", n, pct)
+  ) %>%
+  ggplot(aes(x = Sets, y = n)) +
+  geom_bar(stat = "identity", fill = "#901b1e") +
+  geom_text(aes(label = label),
+            vjust = -0.5,
+            color = "black",
+            size = 4,
+            fontface = "bold") +
+  scale_x_upset(order_by = "degree") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(
+    x = "Set Intersections",
+    y = "Number of Olink Assay targets"  ) +
+  theme_classic() +
+  theme(
+    axis.text = element_text(size = 12, color = "black"),
+    axis.title = element_text(size = 14),
+    plot.title = element_text(size = 16, face = "bold")
+  )
+```
+
+## 6. Overlap between no variance & no pQTL
+```{r venn}
+set_no_var  <- which(comb_data$no_var)
+set_no_pqtl <- which(comb_data$no_pqtl)
+
+venn_plot <- venn.diagram(
+  x = list(no_var = set_no_var, no_pqtl = set_no_pqtl),
+  category.names = c("No Var", "No pQTL"),
+  filename = NULL
+)
+grid.newpage(); grid.draw(venn_plot)
+```
+
+## 7. Correlation boxplot (main figure)
+```{r corr-boxplot}
+counts <- comb_data %>%
+  mutate(no_pqtl_var = no_pqtl & no_var) %>%
+  filter(!is.na(no_var), !is.na(olink_smpnorm_corr)) %>%
+  count(no_pqtl_var)
+
+comb_data %>%
+  mutate(no_pqtl_var = no_pqtl & no_var) %>%
+  filter(!is.na(no_var), !is.na(olink_smpnorm_corr)) %>%
+  ggplot(aes(x = no_pqtl_var, y = olink_smpnorm_corr)) +
+  geom_hline(yintercept = 0, linetype = 'dashed', color = 'black') +
+  geom_boxplot(aes(fill = no_pqtl_var)) +
+  scale_fill_manual(values = c("grey", "#901b1e"), guide = 'none')+
+  geom_text(data = counts, aes(x = no_pqtl_var, y = max(comb_data$olink_smpnorm_corr, na.rm = TRUE) * 1.05, label = n),
+            color = 'black', size = 5) +
+  theme_classic() +
+  theme(axis.text = element_text(size = 15, color = 'black'))
+```
+
+## 8. Hartley LOD plots
+```{r hartle}
+hartle <- read.delim("../data/hartley_lod_plot_data.csv", sep=",")
+
+hartle %>%
+  ggplot(aes(x = tissue, y = percent_below_lod, fill = group)) +
+  geom_boxplot(position = position_dodge(0.8)) +
+  scale_fill_manual(values = c("#901b1e","grey")) +
+  theme_classic()
+```

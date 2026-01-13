@@ -1,0 +1,967 @@
+#!/usr/bin/env python3
+# File: ms_qtl_overlap.py
+# Purpose: annotate olink assay file with GTEx/plasma/pQTL evidence and compare proportions
+# Usage: python ms_qtl_overlap.py [--data-dir /path/to/data] [--infile olink_assay_summary_evidence_inaccuracies.xlsx]
+# Outputs: annotated Excel in data/annotated_olink_assay_with_evidence.xlsx and printed summary
+
+import argparse
+from pathlib import Path
+import pandas as pd
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+# Try to import fisher_exact for contingency table testing; mark availability
+try:
+    from scipy.stats import fisher_exact
+    FISHER_AVAILABLE = True
+except Exception:
+    FISHER_AVAILABLE = False
+
+# --- helpers -----------------------------------------------------------------
+
+# Common column name variants we might encounter for protein identifiers.
+POSSIBLE_ID_COLS = [
+    "uniprot", "Uniprot", "UniProt", "UNIPROT", "uniprot_id",
+    "uniprot_accession", "UniProt ID", "Protein", "protein", "gene", "Gene", "assay", "Assay"
+]
+
+TRUTHY_VALUES = {"true", "t", "1", "yes", "y"}
+FALSY_VALUES = {"false", "f", "0", "no", "n"}
+
+def normalize_identifier(val):
+    """
+    Normalize identifiers for set membership comparisons.
+    Returns upper-case stripped strings, empty string for NaN/blank values.
+    """
+    if val is None or pd.isna(val):
+        return ""
+    s = str(val).strip()
+    if not s or s.lower() == "nan":
+        return ""
+    return s.upper()
+
+def normalize_ensembl_id(val):
+    """
+    Normalize Ensembl gene identifiers (strip whitespace/version suffix, upper-case).
+    """
+    if val is None or pd.isna(val):
+        return ""
+    s = str(val).strip()
+    if not s or s.lower() == "nan":
+        return ""
+    s = s.split(".", 1)[0].strip()
+    if not s:
+        return ""
+    return s.upper()
+
+def tokenize_id_value(value, drop_suffix_after_period=False, delimiters=None, normalize=True):
+    """
+    Split a raw identifier cell into standardized tokens.
+    Supports removing suffixes after '.' (e.g., UniProt.Gene) and splitting on delimiters.
+    Returns a list (possibly empty) of cleaned tokens.
+    """
+    if delimiters is None:
+        delimiters = (";", ",")
+    if value is None or pd.isna(value):
+        return []
+    s = str(value).strip()
+    if not s or s.lower() == "nan":
+        return []
+    tokens = [s]
+    for delim in delimiters:
+        new_tokens = []
+        for tok in tokens:
+            new_tokens.extend(tok.split(delim))
+        tokens = new_tokens
+    cleaned = []
+    for tok in tokens:
+        tok = tok.strip()
+        if not tok:
+            continue
+        if drop_suffix_after_period and "." in tok:
+            tok = tok.split(".", 1)[0].strip()
+        if not tok:
+            continue
+        if normalize:
+            tok = normalize_identifier(tok)
+        cleaned.append(tok)
+    return cleaned
+
+def series_to_ids(series, drop_suffix_after_period=False, normalize=True, delimiters=None):
+    """
+    Convert a pandas Series into a set of normalized identifiers.
+    """
+    ids = set()
+    if series is None:
+        return ids
+    for value in series:
+        for tok in tokenize_id_value(value,
+                                     drop_suffix_after_period=drop_suffix_after_period,
+                                     delimiters=delimiters,
+                                     normalize=normalize):
+            if tok:
+                ids.add(tok)
+    return ids
+
+def first_existing_path(*paths):
+    """
+    Return the first Path in paths that exists; otherwise return the first entry.
+    """
+    for p in paths:
+        if p.exists():
+            return p
+    return paths[0]
+
+def coerce_series_to_bool(series):
+    """
+    Convert a pandas Series with heterogeneous boolean representations to actual booleans.
+    """
+    def _to_bool(val):
+        if isinstance(val, bool):
+            return val
+        if val is None or pd.isna(val):
+            return False
+        if isinstance(val, (int, np.integer, float, np.floating)):
+            return val != 0
+        s = str(val).strip().lower()
+        if not s or s == "nan":
+            return False
+        if s in TRUTHY_VALUES:
+            return True
+        if s in FALSY_VALUES:
+            return False
+        try:
+            return float(s) != 0
+        except Exception:
+            return False
+    return series.apply(_to_bool)
+
+def update_ensembl_to_uniprot(mapping, df, ensembl_candidates, uniprot_candidates):
+    """
+    Populate mapping dict (ensembl -> set of UniProt IDs) using columns in df.
+    """
+    if df is None:
+        return
+    ens_col = find_column(df, ensembl_candidates)
+    uni_col = find_column(df, uniprot_candidates)
+    if not ens_col or not uni_col:
+        return
+    ens_series = df[ens_col]
+    uni_series = df[uni_col]
+    for ens_val, uni_val in zip(ens_series, uni_series):
+        ens = normalize_ensembl_id(ens_val)
+        if not ens:
+            continue
+        tokens = tokenize_id_value(uni_val)
+        if tokens:
+            mapping.setdefault(ens, set()).update(tokens)
+
+def find_column(df, candidates):
+    """
+    Find the first column in df that matches one of the candidate names.
+    Returns the exact column name if found, otherwise None.
+    """
+    for c in candidates:
+        if c in df.columns:
+            return c
+    return None
+
+def read_all_sheets_as_rows(path, **read_kwargs):
+    """
+    Read an Excel file and concatenate all sheets into a single DataFrame.
+    If only a single sheet is present, the result is just that sheet.
+    """
+    x = pd.read_excel(path, sheet_name=None, **read_kwargs)  # returns dict {sheet_name: DataFrame}
+    # If multiple sheets, concatenate them vertically to produce one table
+    return pd.concat(x.values(), ignore_index=True) if isinstance(x, dict) else x
+
+def load_table(path):
+    """
+    Load a table from path. Support Excel (.xls/.xlsx) and text/CSV files.
+    Returns a pandas DataFrame or None if path does not exist.
+    This function tries a couple of reading strategies to be robust to file formats.
+    """
+    path = Path(path)
+    if not path.exists():
+        return None
+
+    # If Excel, prefer reading all sheets
+    suffix = path.suffix.lower()
+    read_kwargs = {}
+    if suffix == ".xls":
+        read_kwargs["engine"] = "xlrd"
+
+    if suffix in [".xls", ".xlsx", ".xlsm"]:
+        try:
+            return read_all_sheets_as_rows(path, **read_kwargs)
+        except Exception:
+            try:
+                # fallback to single-sheet read
+                return pd.read_excel(path, **read_kwargs)
+            except Exception:
+                # If Excel parsing fails entirely (e.g., mislabeled text file), fall through to text loader
+                pass
+    else:
+        # For text files, prefer tab-separated but fall back to comma-separated
+        try:
+            return pd.read_csv(path, sep='\t', dtype=str)
+        except Exception:
+            return pd.read_csv(path, dtype=str)
+
+def extract_ids(df, id_col_candidates=POSSIBLE_ID_COLS, **series_kwargs):
+    """
+    Given a DataFrame df, find a suitable identifier column and return the set of unique IDs.
+    Strips whitespace and drops empty / NaN entries.
+    If no candidate column names found, uses the first column in the DataFrame.
+    Always returns a set (possibly empty).
+    """
+    if df is None:
+        return set()
+    col = find_column(df, id_col_candidates)
+    if col is None:
+        # fallback: use first column
+        col = df.columns[0]
+    return series_to_ids(df[col], **series_kwargs)
+
+# --- main --------------------------------------------------------------------
+
+def main():
+    # ----------------------------
+    # Parse command-line arguments
+    # ----------------------------
+    p = argparse.ArgumentParser()
+    p.add_argument("--data-dir", default=None, help="path to data folder (default: repo/data or ../data)")
+    p.add_argument("--infile", default="olink_assay_summary_evidence_inaccuracies.xlsx",
+                   help="input assay file name in data folder")
+    args = p.parse_args()
+
+    # ----------------------------
+    # Resolve data directory
+    # ----------------------------
+    # Script path used to guess repository layout
+    script_path = Path(__file__).resolve()
+    if args.data_dir:
+        # If user provided a data directory, use that
+        data_dir = Path(args.data_dir).expanduser().resolve()
+    else:
+        # Try two common locations relative to the script:
+        #   - repo_root/data  (script_path.parents[2] assumes script is at scripts/.../ms_qtl_overlap)
+        #   - script_dir/data
+        guess1 = script_path.parents[2] / "data"   # repo root/data
+        guess2 = script_path.parent / "data"
+        if guess1.exists():
+            data_dir = guess1
+        elif guess2.exists():
+            data_dir = guess2
+        else:
+            # fallback to ./data in current working directory
+            data_dir = Path.cwd() / "data"
+
+    if not data_dir.exists():
+        raise FileNotFoundError(f"data folder not found: {data_dir}")
+
+    # ----------------------------
+    # Load input assay file
+    # ----------------------------
+    infile = data_dir / args.infile
+    if not infile.exists():
+        raise FileNotFoundError(f"input file not found: {infile}")
+
+    print("Loading input assay file:", infile)
+    # Read the main assay file (first sheet if Excel)
+    df = pd.read_excel(infile)
+    # Keep a copy of original in case we need to compare later
+    df_orig = df.copy()
+
+    # ----------------------------
+    # Identify protein ID column
+    # ----------------------------
+    id_col = find_column(df, POSSIBLE_ID_COLS)
+    if id_col is None:
+        # If nothing matches our known names, raise an error so the user can inspect columns
+        raise ValueError("No suitable ID column found in input. Candidates: " + ", ".join(POSSIBLE_ID_COLS))
+    print("Using ID column:", id_col)
+
+    # Normalize the ID column name to "protein_id" and ensure string type and trimmed whitespace
+    df = df.rename(columns={id_col: "protein_id"})
+    df["protein_id"] = df["protein_id"].astype(str).str.strip()
+    gene_col = find_column(df_orig, ["gene", "Gene", "target", "Target"])
+    if gene_col:
+        gene_series = df_orig[gene_col].fillna("").astype(str).str.strip()
+    else:
+        gene_series = pd.Series([""] * len(df), index=df.index)
+    df["gene_symbol"] = gene_series
+    df["gene_symbol_norm"] = df["gene_symbol"].str.upper().replace({"NAN": ""})
+
+    # ----------------------------
+    # Detect and normalize core boolean flags (no_pqtl, no_var, no_corr)
+    # ----------------------------
+    # Some input files may have different spellings/cases for these columns; try common variants.
+    flag_names = {}
+    for name in ["no_pqtl", "no_var", "no_corr"]:
+        for cand in [name, name.upper(), name.capitalize(), f"no.{name}", f"No {name}", name.replace("_"," ")]:
+            if cand in df.columns:
+                flag_names[name] = cand
+                break
+        else:
+            # If flag column not found, create it with False default (assume not-flagged)
+            flag_names[name] = None
+            df[name] = False
+
+    # Coerce found flag columns to boolean values using common truth-like string values
+    for k, col in flag_names.items():
+        if col:
+            df[k] = coerce_series_to_bool(df[col])
+        else:
+            # Already created above; ensure dtype is boolean
+            df[k] = df[k].astype(bool)
+
+    # Define core_all_true: True only when all three flags are True
+    df["core_all_true"] = df["no_pqtl"] & df["no_var"] & df["no_corr"]
+    core_mask = df["core_all_true"]
+
+    # ----------------------------
+    # Load evidence files (GTEx, plasma maps, pQTL studies)
+    # ----------------------------
+    print("Loading evidence files from:", data_dir)
+
+    # File paths we expect to exist in the data directory
+    gtex_file = data_dir / "gtex_tissue_enrichment.xlsx"
+    ms_plasma_txt = first_existing_path(data_dir / "ms_plasma_coordinate_mapping.txt",
+                                        data_dir / "ms_plasma_coordinate_mapping.xlsx")
+    canonical_plasma = first_existing_path(data_dir / "canonical_plasma_proteome.xlsx",
+                                           data_dir / "canonical_plasma_proteome.xls")
+
+    niu = data_dir / "niu_et_al_2025_nat_genetics.xlsx"
+    suhr2 = data_dir / "suhre_et_al_2024_nat_comms_2.xlsx"
+    suhr3 = data_dir / "suhre_et_al_2024_nat_comms_3.xlsx"
+    suhr_2025 = data_dir / "suhr_et_al_2025_nat_genetics.xlsx"
+    fan = first_existing_path(data_dir / "fan_et_al_2025.xlsx",
+                              data_dir / "fang_et_al_2025_medrxiv.xlsx")
+    pietzner = data_dir / "pietzner_et_al_medrxiv_2025.xlsx"
+    pietzner_map = data_dir / "pietzner_et_al_id_mapping.xlsx"
+    xu = data_dir / "xu_et_al_nat_comms.xlsx"
+    eldjarn = data_dir / "eldjarn_et_al_nature_2023.xlsx"
+    hartle = first_existing_path(data_dir / "hartley_et_al_2025_biorxivxlsx.xlsx",
+                                 data_dir / "hartle_et_al_2025_biorxiv.xlsx")
+    hpa_file = data_dir / "hpa_24.tsv"
+
+    ensembl_to_uniprot = {}
+
+    # --- GTEx tissues processing ---
+    # Load GTEx table (may contain multiple rows per protein, one per tissue)
+    gtex_df = load_table(gtex_file) if gtex_file.exists() else None
+    tissues_by_id = {}
+    if gtex_df is not None:
+        update_ensembl_to_uniprot(
+            ensembl_to_uniprot,
+            gtex_df,
+            ["ENSID", "ens", "ensembl_id", "ensembl", "Ensembl_ID"],
+            ["uniprot_id", "UniProt", "uniprot"]
+        )
+        # Find ID column in GTEx file (use same candidate list)
+        idc = find_column(gtex_df, POSSIBLE_ID_COLS) or gtex_df.columns[0]
+
+        # Try to find a tissue column using common names; if not found we will fallback later
+        tissue_col = None
+        for c in ["organ", "tissue", "Tissue", "tissues", "Tissues", "GTEx tissue", "gtex_tissue"]:
+            if c in gtex_df.columns:
+                tissue_col = c
+                break
+        if tissue_col is None:
+            # If no obvious tissue column, try to use the second column (common layout is id,tissue,...)
+            tissue_candidates = [c for c in gtex_df.columns if c != idc]
+            tissue_col = tissue_candidates[0] if tissue_candidates else None
+
+        if tissue_col:
+            enriched_col = find_column(gtex_df, ["enriched", "Enriched", "ENRICHED", "is_enriched", "is enriched"])
+            if enriched_col:
+                enriched_mask = gtex_df[enriched_col]
+                if enriched_mask.dtype != bool:
+                    enriched_mask = enriched_mask.astype(str).str.lower().isin(["true", "t", "1", "yes", "y"])
+                gtex_df = gtex_df[enriched_mask]
+            gtex_df[idc] = gtex_df[idc].apply(normalize_identifier)
+            gtex_df[tissue_col] = gtex_df[tissue_col].astype(str).str.strip()
+            for _, row in gtex_df.iterrows():
+                key = row[idc]
+                if not key:
+                    continue
+                tissue = str(row[tissue_col]).strip()
+                if not tissue or tissue.lower() == "nan":
+                    continue
+                tissues_by_id.setdefault(key, set()).add(tissue)
+
+    # --- Plasma evidence (MS mapping and canonical reference) ---
+    ms_plasma_df = load_table(ms_plasma_txt) if ms_plasma_txt.exists() else None
+    canonical_df = load_table(canonical_plasma) if canonical_plasma.exists() else None
+
+    # Extract ID sets from these files for fast membership testing
+    ms_ids = extract_ids(ms_plasma_df) if ms_plasma_df is not None else set()
+    canonical_ids = extract_ids(canonical_df) if canonical_df is not None else set()
+    plasma_union = ms_ids.union(canonical_ids)
+
+    # --- pQTL evidence from studies ---
+    niu_df = load_table(niu) if niu.exists() else None
+    suhr2_df = load_table(suhr2) if suhr2.exists() else None
+    suhr3_df = load_table(suhr3) if suhr3.exists() else None
+    suhr_2025_df = load_table(suhr_2025) if suhr_2025.exists() else None
+    fan_df = load_table(fan) if fan.exists() else None
+    pietzner_df = load_table(pietzner) if pietzner.exists() else None
+    seer_map_df = load_table(pietzner_map) if pietzner_map.exists() else None
+    xu_df = load_table(xu) if xu.exists() else None
+    eldjarn_df = load_table(eldjarn) if eldjarn.exists() else None
+    hartle_excel = None
+    if hartle.exists():
+        try:
+            hartle_excel = pd.ExcelFile(hartle)
+        except Exception as exc:
+            print(f"Warning: unable to open Hartle workbook {hartle}: {exc}")
+
+    niu_ids = extract_ids(niu_df) if niu_df is not None else set()
+    # Combine both Suhre 2024 sheets (if present) into a single set
+    suhr_ids = set()
+    if suhr2_df is not None:
+        suhr_ids |= extract_ids(suhr2_df)
+    if suhr3_df is not None:
+        suhr_ids |= extract_ids(suhr3_df)
+    # Extract IDs from Suhre 2025 study separately
+    suhr_2025_ids = extract_ids(suhr_2025_df) if suhr_2025_df is not None else set()
+    fan_ids = set()
+    if fan_df is not None:
+        fan_id_col = find_column(fan_df, POSSIBLE_ID_COLS)
+        if fan_id_col:
+            fan_ids = extract_ids(fan_df)
+        else:
+            fan_ens_col = find_column(fan_df, ["Ensembl_ID", "ensembl_id", "ensembl", "ens"])
+            if fan_ens_col and ensembl_to_uniprot:
+                fan_df[fan_ens_col] = fan_df[fan_ens_col].apply(normalize_ensembl_id)
+                for ens in fan_df[fan_ens_col]:
+                    if not ens:
+                        continue
+                    mapped = ensembl_to_uniprot.get(ens)
+                    if mapped:
+                        fan_ids.update(mapped)
+            if not fan_ids:
+                gene_col = find_column(fan_df, ["gene", "Gene"])
+                if gene_col:
+                    fan_ids = series_to_ids(fan_df[gene_col])
+    # Seer ID -> UniProt mapping for Pietzner plasma study
+    seer_to_uniprot = {}
+    if seer_map_df is not None:
+        update_ensembl_to_uniprot(
+            ensembl_to_uniprot,
+            seer_map_df,
+            ["ensembl_gene_id", "Ensembl ID", "ensembl"],
+            ["uniprot_id", "UniProt", "UniProt ID"]
+        )
+        seer_col = find_column(seer_map_df, ["Seer ID", "seer id", "seer_id", "SeerID"])
+        uniprot_col = find_column(seer_map_df, ["uniprot_id", "UniProt", "UniProt ID"])
+        group_col = find_column(seer_map_df, ["protein_group_id", "protein group id", "Protein group"])
+        if seer_col:
+            seer_map_df[seer_col] = seer_map_df[seer_col].apply(normalize_identifier)
+            for _, row in seer_map_df.iterrows():
+                key = row[seer_col]
+                if not key:
+                    continue
+                tokens = set()
+                if uniprot_col:
+                    tokens.update(tokenize_id_value(row.get(uniprot_col)))
+                if not tokens and group_col:
+                    tokens.update(tokenize_id_value(row.get(group_col)))
+                if tokens:
+                    seer_to_uniprot.setdefault(key, set()).update(tokens)
+        else:
+            print("Warning: Could not find 'Seer ID' column in Pietzner mapping file.")
+    else:
+        print("Warning: Pietzner Seer ID mapping file not found; cannot harmonize Pietzner IDs.")
+
+    # Pietzner plasma study IDs mapped through Seer IDs
+    pietzner_ids = set()
+    if pietzner_df is not None:
+        seer_col = find_column(pietzner_df, ["Seer ID", "seer id", "seer_id", "SeerID"])
+        if seer_col and seer_to_uniprot:
+            pietzner_df[seer_col] = pietzner_df[seer_col].apply(normalize_identifier)
+            unmapped = set()
+            for seer_id in pietzner_df[seer_col]:
+                if not seer_id:
+                    continue
+                mapped = seer_to_uniprot.get(seer_id)
+                if mapped:
+                    pietzner_ids.update(mapped)
+                else:
+                    unmapped.add(seer_id)
+            if unmapped:
+                print(f"Note: {len(unmapped)} Seer IDs in Pietzner data lacked UniProt mappings.")
+        elif seer_col:
+            print("Warning: Pietzner data has Seer IDs but mapping dictionary is empty; falling back to raw IDs.")
+            pietzner_ids = extract_ids(pietzner_df)
+        else:
+            pietzner_ids = extract_ids(pietzner_df)
+    else:
+        pietzner_ids = set()
+
+    # Xu et al. plasma study uses UniProtID.Gene format; strip suffix after '.'
+    xu_ids = set()
+    if xu_df is not None:
+        uniprot_col = find_column(xu_df, ["uniprot_id", "UniProt", "uniprot"])
+        if uniprot_col:
+            xu_ids = series_to_ids(xu_df[uniprot_col], drop_suffix_after_period=True)
+        else:
+            xu_ids = extract_ids(xu_df, drop_suffix_after_period=True)
+    eldjarn_ids = extract_ids(eldjarn_df) if eldjarn_df is not None else set()
+
+    # Hartle et al. (2025) LOD and tissue-specific pQTL analyses (gene-based)
+    hartle_lod_columns = []
+    hartle_pqtl_columns = []
+    hartle_plot_paths = []
+    if hartle_excel is not None:
+        gene_norm = df["gene_symbol_norm"]
+        lod_sheets = [s for s in hartle_excel.sheet_names if s.lower().endswith("_lod")]
+        pqtl_sheets = [s for s in hartle_excel.sheet_names if s.lower().endswith("_pqtl")]
+        plot_dir = data_dir / "hartle_plots"
+        plot_dir.mkdir(parents=True, exist_ok=True)
+
+        lod_density_data = []
+        lod_plot_records = []
+        for sheet in lod_sheets:
+            lod_df = hartle_excel.parse(sheet)
+            gene_c = find_column(lod_df, ["gene", "Gene"])
+            value_c = find_column(lod_df, ["percent_below_LOD", "percent below LOD", "percent_below_lod"])
+            if not gene_c or not value_c:
+                print(f"Warning: Hartle LOD sheet '{sheet}' missing expected columns.")
+                continue
+            tmp = lod_df[[gene_c, value_c]].copy()
+            tmp[gene_c] = tmp[gene_c].fillna("").astype(str).str.strip().str.upper()
+            tmp[value_c] = pd.to_numeric(tmp[value_c], errors="coerce")
+            tmp = tmp[(tmp[gene_c] != "") & (~tmp[value_c].isna())]
+            if tmp.empty:
+                continue
+            gene_value = tmp.groupby(gene_c)[value_c].mean().to_dict()
+            sheet_lower = sheet.lower()
+            tissue = sheet_lower[:-4] if sheet_lower.endswith("_lod") else sheet_lower
+            tissue_safe = tissue.replace(" ", "_")
+            col_name = f"hartle_{tissue_safe}_percent_below_lod"
+            desc = f"Hartle {tissue.replace('_', ' ')} % below LOD"
+            df[col_name] = pd.to_numeric(gene_norm.map(gene_value), errors="coerce")
+            hartle_lod_columns.append((col_name, desc))
+
+            core_vals = df.loc[core_mask, col_name].dropna().astype(float)
+            other_vals = df.loc[~core_mask, col_name].dropna().astype(float)
+            if len(core_vals) == 0 and len(other_vals) == 0:
+                continue
+            lod_density_data.append((tissue_safe, tissue.replace("_", " ").title(), core_vals.to_numpy(), other_vals.to_numpy()))
+            lod_plot_records.extend(
+                {"tissue": tissue_safe, "group": "core", "percent_below_lod": val}
+                for val in core_vals.tolist()
+            )
+            lod_plot_records.extend(
+                {"tissue": tissue_safe, "group": "other", "percent_below_lod": val}
+                for val in other_vals.tolist()
+            )
+            plt.figure(figsize=(6, 4))
+            total_points = len(core_vals) + len(other_vals)
+            bins = 30 if total_points >= 30 else max(10, total_points if total_points > 0 else 10)
+            plt.hist(other_vals, bins=bins, color="#4c72b0", alpha=0.6, label="Other proteins", density=True)
+            plt.hist(core_vals, bins=bins, color="#c0392b", alpha=0.7, label="Core proteins", density=True)
+            plt.xlabel("% below LOD")
+            plt.ylabel("Density")
+            plt.title(f"Hartle {tissue.replace('_', ' ').title()} % below LOD")
+            plt.legend()
+            plot_path = plot_dir / f"{tissue_safe}_lod_hist.png"
+            plt.tight_layout()
+            plt.savefig(plot_path, dpi=150)
+            plt.close()
+            hartle_plot_paths.append(plot_path)
+            print(f"Hartle LOD histogram saved to: {plot_path}")
+
+        if lod_density_data:
+            combined_path = plot_dir / "hartle_lod_combined_density.png"
+            plt.figure(figsize=(8, 5))
+            bins = np.linspace(0, 100, 40)
+            bin_centers = 0.5 * (bins[:-1] + bins[1:])
+            color_cycle = plt.cm.tab10(np.linspace(0, 1, max(10, len(lod_density_data))))
+            for idx, (tissue_safe, tissue_label, core_vals, other_vals) in enumerate(lod_density_data):
+                color = color_cycle[idx % len(color_cycle)]
+                if len(other_vals) > 0:
+                    hist_other, _ = np.histogram(other_vals, bins=bins, density=True)
+                    plt.plot(bin_centers, hist_other, color=color, linestyle="-", label=f"{tissue_label} (others)")
+                if len(core_vals) > 0:
+                    hist_core, _ = np.histogram(core_vals, bins=bins, density=True)
+                    plt.plot(bin_centers, hist_core, color=color, linestyle="--", label=f"{tissue_label} (core)")
+            plt.xlabel("% below LOD")
+            plt.ylabel("Density")
+            plt.title("Hartle % below LOD distributions")
+            plt.legend(fontsize=8, ncol=2)
+            plt.tight_layout()
+            plt.savefig(combined_path, dpi=150)
+            plt.close()
+            print(f"Hartle combined LOD density plot saved to: {combined_path}")
+        if lod_plot_records:
+            lod_data_path = plot_dir / "hartle_lod_plot_data.csv"
+            pd.DataFrame(lod_plot_records).to_csv(lod_data_path, index=False)
+            print(f"Hartle LOD plot data exported to: {lod_data_path}")
+
+        for sheet in pqtl_sheets:
+            pqtl_df = hartle_excel.parse(sheet)
+            gene_c = find_column(pqtl_df, ["gene", "Gene"])
+            if not gene_c:
+                print(f"Warning: Hartle pQTL sheet '{sheet}' missing gene column.")
+                continue
+            genes = pqtl_df[gene_c].fillna("").astype(str).str.strip().str.upper()
+            genes = set(g for g in genes if g)
+            if not genes:
+                continue
+            sheet_lower = sheet.lower()
+            tissue = sheet_lower[:-5] if sheet_lower.endswith("_pqtl") else sheet_lower
+            tissue_safe = tissue.replace(" ", "_")
+            col_name = f"pqtl_hartle_{tissue_safe}"
+            desc = f"Hartle {tissue.replace('_', ' ')} pQTL"
+            df[col_name] = df["gene_symbol_norm"].isin(genes)
+            hartle_pqtl_columns.append((col_name, desc))
+
+    # --- Human Protein Atlas (HPA) processing ---
+    # Load HPA data for secreted proteins and protein classes
+    hpa_df = load_table(hpa_file) if hpa_file.exists() else None
+    secreted_ids = set()
+    secretome_location_by_id = {}
+    secretome_function_by_id = {}
+    protein_classes_by_id = {}
+    
+    if hpa_df is not None:
+        print(f"Loading HPA data from: {hpa_file}")
+        # Normalize column names (some may have quotes)
+        hpa_df.columns = [c.strip('"').strip() for c in hpa_df.columns]
+        
+        # Find relevant columns
+        hpa_gene_col = find_column(hpa_df, ["Gene", "gene", "Gene name"])
+        hpa_uniprot_col = find_column(hpa_df, ["Uniprot", "UniProt", "uniprot"])
+        secretome_location_col = find_column(hpa_df, ["Secretome location", "secretome location", "Secretome"])
+        secretome_function_col = find_column(hpa_df, ["Secretome function", "secretome function"])
+        protein_class_col = find_column(hpa_df, ["Protein class", "protein class", "Protein classes"])
+        
+        if not hpa_uniprot_col and not hpa_gene_col:
+            print("Warning: Could not find gene or UniProt column in HPA file")
+        else:
+            # Build mapping of protein ID -> secretome info and protein classes
+            for _, row in hpa_df.iterrows():
+                ids_for_row = set()
+                
+                # Collect identifiers (UniProt and/or gene)
+                if hpa_uniprot_col:
+                    uniprot_tokens = tokenize_id_value(row.get(hpa_uniprot_col))
+                    ids_for_row.update(uniprot_tokens)
+                
+                if hpa_gene_col:
+                    gene_val = normalize_identifier(row.get(hpa_gene_col))
+                    if gene_val:
+                        ids_for_row.add(gene_val)
+                
+                if not ids_for_row:
+                    continue
+                
+                # Mark as secreted if has secretome location OR function
+                is_secreted = False
+                
+                # Check secretome location
+                if secretome_location_col:
+                    location_val = str(row.get(secretome_location_col, "")).strip()
+                    if location_val and location_val.lower() not in ["", "nan", "na"]:
+                        is_secreted = True
+                        for pid in ids_for_row:
+                            secretome_location_by_id.setdefault(pid, set()).add(location_val)
+                
+                # Check secretome function
+                if secretome_function_col:
+                    function_val = str(row.get(secretome_function_col, "")).strip()
+                    if function_val and function_val.lower() not in ["", "nan", "na"]:
+                        is_secreted = True
+                        for pid in ids_for_row:
+                            secretome_function_by_id.setdefault(pid, set()).add(function_val)
+                
+                # Add to secreted set if either location or function exists
+                if is_secreted:
+                    secreted_ids.update(ids_for_row)
+                
+                # Collect protein classes
+                if protein_class_col:
+                    class_val = str(row.get(protein_class_col, "")).strip()
+                    if class_val and class_val.lower() not in ["", "nan", "na"]:
+                        # Split multiple classes (typically comma-separated)
+                        classes = [c.strip() for c in class_val.split(",") if c.strip()]
+                        for pid in ids_for_row:
+                            protein_classes_by_id.setdefault(pid, set()).update(classes)
+            
+            print(f"  - Found {len(secreted_ids)} secreted protein IDs")
+            print(f"  - Found {len(secretome_location_by_id)} proteins with secretome location")
+            print(f"  - Found {len(secretome_function_by_id)} proteins with secretome function")
+            print(f"  - Found {len(protein_classes_by_id)} proteins with class annotations")
+    else:
+        print(f"Warning: HPA file not found: {hpa_file}")
+
+    # ----------------------------
+    # Annotate the main DataFrame with evidence flags & counts
+    # ----------------------------
+    def lookup_in_set(val, s):
+        """
+        Safe membership test that normalizes identifiers before lookup.
+        Returns False for missing/blank values.
+        """
+        if not s:
+            return False
+        v = normalize_identifier(val)
+        return (v != "") and (v in s)
+
+    # Mark whether the protein appears in any GTEx tissue mapping
+    # in_gtex is True if the protein has at least one tissue entry in tissues_by_id
+    gtex_lookup = df["protein_id"].apply(lambda x: tissues_by_id.get(normalize_identifier(x), set()))
+    df["in_gtex"] = gtex_lookup.apply(lambda s: len(s) > 0)
+    # gtex_tissues: semicolon-separated list of tissues (empty string if none)
+    df["gtex_tissues"] = gtex_lookup.apply(lambda s: ";".join(sorted(s)))
+    # gtex_n_tissues: count of unique tissues mapped to the protein (0 if none)
+    df["gtex_n_tissues"] = gtex_lookup.apply(len)
+
+    # Plasma evidence: present in either ms mapping or canonical plasma proteome
+    df["in_plasma_evidence"] = df["protein_id"].apply(lambda x: lookup_in_set(x, plasma_union))
+
+    # pQTL evidence flags: presence in different studies
+    df["pqtl_plasma_niu"] = df["protein_id"].apply(lambda x: lookup_in_set(x, niu_ids))
+    df["pqtl_plasma_suhr"] = df["protein_id"].apply(lambda x: lookup_in_set(x, suhr_ids))
+    df["pqtl_plasma_suhr_2025"] = df["protein_id"].apply(lambda x: lookup_in_set(x, suhr_2025_ids))
+    df["pqtl_plasma_pietzner"] = df["protein_id"].apply(lambda x: lookup_in_set(x, pietzner_ids))
+    df["pqtl_plasma_xu"] = df["protein_id"].apply(lambda x: lookup_in_set(x, xu_ids))
+    df["pqtl_plasma_eldjarn"] = df["protein_id"].apply(lambda x: lookup_in_set(x, eldjarn_ids))
+    plasma_pqtl_cols = ["pqtl_plasma_niu", "pqtl_plasma_suhr", "pqtl_plasma_suhr_2025", "pqtl_plasma_pietzner", "pqtl_plasma_xu"]
+    # Combined plasma pQTL flag (any plasma source)
+    df["pqtl_any_plasma"] = df[plasma_pqtl_cols].any(axis=1)
+
+    # Tissue pQTL evidence from Fan et al.
+    df["pqtl_tissue_fan"] = df["protein_id"].apply(lambda x: lookup_in_set(x, fan_ids))
+
+    # HPA annotations - check both UniProt ID and gene symbol
+    def lookup_hpa(row, id_set):
+        """Check if protein is in HPA set by UniProt ID or gene symbol."""
+        if not id_set:
+            return False
+        # Check UniProt ID
+        uniprot_match = lookup_in_set(row["protein_id"], id_set)
+        if uniprot_match:
+            return True
+        # Check gene symbol
+        gene_match = lookup_in_set(row["gene_symbol"], id_set)
+        return gene_match
+    
+    df["hpa_secreted"] = df.apply(lambda row: lookup_hpa(row, secreted_ids), axis=1)
+    
+    # Get secretome locations and functions for each protein
+    def get_secretome_info(row, info_dict):
+        """Get secretome info (location or function) for this protein."""
+        info = set()
+        # Check by UniProt
+        uniprot_norm = normalize_identifier(row["protein_id"])
+        if uniprot_norm and uniprot_norm in info_dict:
+            info.update(info_dict[uniprot_norm])
+        # Check by gene
+        gene_norm = normalize_identifier(row["gene_symbol"])
+        if gene_norm and gene_norm in info_dict:
+            info.update(info_dict[gene_norm])
+        return info
+    
+    df["hpa_secretome_location"] = df.apply(lambda row: get_secretome_info(row, secretome_location_by_id), axis=1)
+    df["hpa_secretome_location_str"] = df["hpa_secretome_location"].apply(lambda x: ";".join(sorted(x)) if x else "")
+    
+    df["hpa_secretome_function"] = df.apply(lambda row: get_secretome_info(row, secretome_function_by_id), axis=1)
+    df["hpa_secretome_function_str"] = df["hpa_secretome_function"].apply(lambda x: ";".join(sorted(x)) if x else "")
+    
+    # Get protein classes for each protein (multiple classes possible)
+    def get_protein_classes(row):
+        """Get all protein classes for this protein."""
+        classes = set()
+        # Check by UniProt
+        uniprot_norm = normalize_identifier(row["protein_id"])
+        if uniprot_norm and uniprot_norm in protein_classes_by_id:
+            classes.update(protein_classes_by_id[uniprot_norm])
+        # Check by gene
+        gene_norm = normalize_identifier(row["gene_symbol"])
+        if gene_norm and gene_norm in protein_classes_by_id:
+            classes.update(protein_classes_by_id[gene_norm])
+        return classes
+    
+    df["hpa_protein_classes"] = df.apply(get_protein_classes, axis=1)
+    df["hpa_protein_classes_str"] = df["hpa_protein_classes"].apply(lambda x: ";".join(sorted(x)) if x else "")
+    df["hpa_n_classes"] = df["hpa_protein_classes"].apply(len)
+
+    # ----------------------------
+    # Summarize proportions and perform Fisher's exact test
+    # ----------------------------
+    # Annotations to report: each tuple is (column_name, description, type)
+    annotations = [
+        ("in_gtex", "Any GTEx tissue", "bool"),
+        ("gtex_n_tissues", "Number of GTEx tissues", "numeric"),
+        ("in_plasma_evidence", "Plasma evidence (MS or canonical)", "bool"),
+        ("pqtl_plasma_niu", "plasma pQTL (niu)", "bool"),
+        ("pqtl_plasma_suhr", "plasma pQTL (suhr 2024)", "bool"),
+        ("pqtl_plasma_suhr_2025", "plasma pQTL (suhr 2025)", "bool"),
+        ("pqtl_plasma_pietzner", "plasma pQTL (pietzner)", "bool"),
+        ("pqtl_plasma_xu", "plasma pQTL (xu)", "bool"),
+        ("pqtl_plasma_eldjarn", "plasma pQTL (eldjarn, SomaScan)", "bool"),
+        ("pqtl_any_plasma", "any plasma pQTL (niu, suhr, suhr_2025, pietzner, xu)", "bool"),
+        ("pqtl_tissue_fan", "tissue pQTL (fan)", "bool"),
+        ("hpa_secreted", "HPA secreted protein", "bool"),
+        ("hpa_n_classes", "HPA number of protein classes", "numeric")
+    ]
+    for col, desc in hartle_lod_columns:
+        annotations.append((col, desc, "numeric"))
+    for col, desc in hartle_pqtl_columns:
+        annotations.append((col, desc, "bool"))
+
+    report_rows = []
+    # Define mask for proteins outside the core set
+    other_mask = ~core_mask
+
+    def safe_fisher(a, b, c, d):
+        """
+        Run Fisher's exact test on contingency table [[a,b],[c,d]].
+        Returns dict with odds_ratio and p_value if scipy is available and test succeeds.
+        Otherwise returns None.
+        """
+        if not FISHER_AVAILABLE:
+            return None
+        try:
+            OR, p = fisher_exact([[a,b],[c,d]])
+            return {"odds_ratio": OR, "p_value": p}
+        except Exception:
+            return None
+
+    # Print a short summary comparing proportions in the core set vs other proteins
+    print("\nProportion summary (core_all_true=True) vs (others):")
+    for col, desc, col_type in annotations:
+        if col not in df.columns:
+            continue
+        if col_type == "numeric":
+            core_vals = df.loc[core_mask, col].dropna().astype(float)
+            other_vals = df.loc[other_mask, col].dropna().astype(float)
+            core_mean = core_vals.mean() if len(core_vals)>0 else np.nan
+            other_mean = other_vals.mean() if len(other_vals)>0 else np.nan
+            print(f"- {desc}: mean (core)={core_mean:.3f}, mean (other)={other_mean:.3f}  (n_core={len(core_vals)}, n_other={len(other_vals)})")
+            report_rows.append((col, desc, core_mean, other_mean, len(core_vals), len(other_vals), None))
+        else:
+            core_pos = df.loc[core_mask, col].sum()
+            core_n = core_mask.sum()
+            other_pos = df.loc[other_mask, col].sum()
+            other_n = other_mask.sum()
+            core_prop = core_pos / core_n if core_n>0 else np.nan
+            other_prop = other_pos / other_n if other_n>0 else np.nan
+            fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos)
+            pval = fisher["p_value"] if fisher else None
+            orr = fisher["odds_ratio"] if fisher else None
+            print(f"- {desc}: prop(core)={core_prop:.3f} ({core_pos}/{core_n}), prop(other)={other_prop:.3f} ({other_pos}/{other_n})"
+                  + (f", OR={orr:.3g}, p={pval:.3g}" if fisher else ""))
+            report_rows.append((col, desc, core_prop, other_prop, core_n, other_n, {"odds_ratio": orr, "p_value": pval}))
+
+    # GTEx tissue-specific summary
+    all_tissues = sorted({t for tissues in gtex_lookup if tissues for t in tissues})
+    if all_tissues:
+        print("\nGTEx tissue-specific presence (sorted by total hits):")
+        tissue_stats = []
+        core_n = core_mask.sum()
+        other_n = other_mask.sum()
+        gtex_core = gtex_lookup[core_mask]
+        gtex_other = gtex_lookup[other_mask]
+        for tissue in all_tissues:
+            core_pos = gtex_core.apply(lambda s, tissue=tissue: tissue in s).sum()
+            other_pos = gtex_other.apply(lambda s, tissue=tissue: tissue in s).sum()
+            total_pos = core_pos + other_pos
+            if total_pos == 0:
+                continue
+            core_prop = (core_pos / core_n) if core_n else np.nan
+            other_prop = (other_pos / other_n) if other_n else np.nan
+            fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos) if core_n and other_n else None
+            orr = fisher["odds_ratio"] if fisher else None
+            pval = fisher["p_value"] if fisher else None
+            tissue_stats.append((total_pos, tissue, core_pos, other_pos, core_prop, other_prop, orr, pval))
+        for _, tissue, core_pos, other_pos, core_prop, other_prop, orr, pval in sorted(tissue_stats, reverse=True):
+            core_prop_str = f"{core_prop:.3f}" if not np.isnan(core_prop) else "nan"
+            other_prop_str = f"{other_prop:.3f}" if not np.isnan(other_prop) else "nan"
+            orr_str = f"{orr:.3g}" if orr is not None else "nan"
+            pval_str = f"{pval:.3g}" if pval is not None else "nan"
+            print(f"  - {tissue}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}")
+
+    # HPA protein class-specific summary
+    if protein_classes_by_id:
+        print("\nHPA Protein class enrichment (sorted by total proteins, showing top 30):")
+        all_classes = set()
+        for classes_set in df["hpa_protein_classes"]:
+            all_classes.update(classes_set)
+        
+        class_stats = []
+        core_n = core_mask.sum()
+        other_n = other_mask.sum()
+        core_classes = df.loc[core_mask, "hpa_protein_classes"]
+        other_classes = df.loc[other_mask, "hpa_protein_classes"]
+        
+        for pclass in all_classes:
+            core_pos = core_classes.apply(lambda x: pclass in x).sum()
+            other_pos = other_classes.apply(lambda x: pclass in x).sum()
+            total_pos = core_pos + other_pos
+            if total_pos == 0:
+                continue
+            core_prop = (core_pos / core_n) if core_n else np.nan
+            other_prop = (other_pos / other_n) if other_n else np.nan
+            fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos) if core_n and other_n else None
+            orr = fisher["odds_ratio"] if fisher else None
+            pval = fisher["p_value"] if fisher else None
+            class_stats.append((total_pos, pclass, core_pos, other_pos, core_prop, other_prop, orr, pval))
+        
+        # Show top 30 classes by total count
+        for _, pclass, core_pos, other_pos, core_prop, other_prop, orr, pval in sorted(class_stats, reverse=True)[:30]:
+            core_prop_str = f"{core_prop:.3f}" if not np.isnan(core_prop) else "nan"
+            other_prop_str = f"{other_prop:.3f}" if not np.isnan(other_prop) else "nan"
+            orr_str = f"{orr:.3g}" if orr is not None else "nan"
+            pval_str = f"{pval:.3g}" if pval is not None else "nan"
+            print(f"  - {pclass}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}")
+
+    # HPA secretome function enrichment
+    if secretome_function_by_id:
+        print("\nHPA Secretome function enrichment:")
+        all_functions = set()
+        for functions_set in df["hpa_secretome_function"]:
+            all_functions.update(functions_set)
+        
+        function_stats = []
+        core_n = core_mask.sum()
+        other_n = other_mask.sum()
+        core_functions = df.loc[core_mask, "hpa_secretome_function"]
+        other_functions = df.loc[other_mask, "hpa_secretome_function"]
+        
+        for func in all_functions:
+            core_pos = core_functions.apply(lambda x: func in x).sum()
+            other_pos = other_functions.apply(lambda x: func in x).sum()
+            total_pos = core_pos + other_pos
+            if total_pos == 0:
+                continue
+            core_prop = (core_pos / core_n) if core_n else np.nan
+            other_prop = (other_pos / other_n) if other_n else np.nan
+            fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos) if core_n and other_n else None
+            orr = fisher["odds_ratio"] if fisher else None
+            pval = fisher["p_value"] if fisher else None
+            function_stats.append((total_pos, func, core_pos, other_pos, core_prop, other_prop, orr, pval))
+        
+        for _, func, core_pos, other_pos, core_prop, other_prop, orr, pval in sorted(function_stats, reverse=True):
+            core_prop_str = f"{core_prop:.3f}" if not np.isnan(core_prop) else "nan"
+            other_prop_str = f"{other_prop:.3f}" if not np.isnan(other_prop) else "nan"
+            orr_str = f"{orr:.3g}" if orr is not None else "nan"
+            pval_str = f"{pval:.3g}" if pval is not None else "nan"
+            print(f"  - {func}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}")
+
+    # ----------------------------
+    # Save annotated file back to data directory
+    # ----------------------------
+    outfile_stem = Path(args.infile).stem
+    out_path = data_dir / f"{outfile_stem}_annotated_with_evidence.xlsx"
+    df.to_excel(out_path, index=False)
+    print("\nAnnotated file written to:", out_path)
+
+if __name__ == "__main__":
+    main()
