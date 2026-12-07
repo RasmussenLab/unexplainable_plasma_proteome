@@ -1,0 +1,3 @@
+measure,label,n_no_corr,median_no_corr,q1_no_corr,q3_no_corr,n_correlated,median_correlated,q1_correlated,q3_correlated,mannwhitney_p
+abundance_rank_olink,Relative abundance rank (Olink),538,0.55856035,0.36209982075,0.7365778485000001,1304,0.999801153,0.9568005565,1.0,9.063427342134267e-196
+below_lod_pct,Samples below LOD [%],537,4.07,2.46,6.65,1301,2.98,1.9,4.44,1.203158383018708e-18
