@@ -1,0 +1,7 @@
+source,tissue,n_core,median_core,n_other,median_other,mannwhitney_p
+Pietzner et al. 2025a,plasma (UK Biobank),96,6.95,2823,4.05,5.433587222028086e-22
+Hartley et al. 2025,aorta,36,3.76344086021505,541,0.0,
+Hartley et al. 2025,liver,36,1.012145748987856,541,0.0,
+Hartley et al. 2025,mammary,36,4.59183673469388,541,0.0,
+Hartley et al. 2025,muscle,36,9.66542750929368,541,0.0,
+Hartley et al. 2025,plasma,35,36.2676056338028,551,0.0,

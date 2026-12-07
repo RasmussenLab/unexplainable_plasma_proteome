@@ -1,0 +1,2 @@
+universe_n,observed_intersection,n_perm,seed,marginal_no_pqtl,marginal_no_var,marginal_no_corr,null_mean,null_sd,expected_if_independent,null_min,null_max,n_perm_ge_observed,p_empirical_upper,p_empirical_two_sided,fold_enrichment_vs_null_mean
+1838,96,10000,1,143,171,537,3.9355,1.94059690343826,3.887007865624863,0,14,0,9.999000099990002e-05,9.999000099990002e-05,24.393342650235038

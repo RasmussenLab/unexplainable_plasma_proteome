@@ -1,0 +1,13 @@
+var_cutoff,corr_cutoff,is_published_cutoff,intersection_size
+0.95,0.05,False,79
+0.95,0.1,False,104
+0.95,0.2,False,123
+0.98,0.05,False,78
+0.98,0.1,False,102
+0.98,0.2,False,119
+0.99,0.05,False,74
+0.99,0.1,True,96
+0.99,0.2,False,108
+0.995,0.05,False,71
+0.995,0.1,False,89
+0.995,0.2,False,97

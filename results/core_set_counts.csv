@@ -1,0 +1,19 @@
+set,n,kind
+rows in per-assay table,2923,definition
+<1% variance explained,411,definition
+no pQTL,354,definition
+<1% variance explained and no pQTL,283,definition
+targets with SomaScan data,1842,definition
+all three criteria evaluable,1838,definition
+"<1% variance, no pQTL, with SomaScan data",115,definition
+core (all three criteria),96,definition
+no SomaScan correlation plus >=1 other criterion,152,definition
+Figure 1b: pQTL and/or >1% variance explained,1723,definition
+Figure 1b: neither,115,definition
+no SomaScan correlation only,386,figure_1c
+<1% variance explained only,83,figure_1c
+no pQTL only,60,figure_1c
+<1% variance explained + no pQTL,187,figure_1c
+no SomaScan correlation + <1% variance explained,45,figure_1c
+no SomaScan correlation + no pQTL,11,figure_1c
+all three,96,figure_1c

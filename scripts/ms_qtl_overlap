@@ -6,8 +6,12 @@
 
 import argparse
 from pathlib import Path
+import sys
 import pandas as pd
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import analysis_common as ac
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -18,6 +22,15 @@ try:
     FISHER_AVAILABLE = True
 except Exception:
     FISHER_AVAILABLE = False
+
+# Conditional-MLE odds ratio with exact confidence interval (scipy >= 1.10).
+# We keep the Fisher two-sided p-value and the (unconditional) sample odds ratio for
+# backwards compatibility, and add the exact conditional 95% CI on top.
+try:
+    from scipy.stats.contingency import odds_ratio as conditional_odds_ratio
+    OR_CI_AVAILABLE = True
+except Exception:
+    OR_CI_AVAILABLE = False
 
 try:
     from scipy.stats import false_discovery_control
@@ -37,6 +50,9 @@ POSSIBLE_ID_COLS = [
     "uniprot", "Uniprot", "UniProt", "UNIPROT", "uniprot_id",
     "uniprot_accession", "UniProt ID", "Protein", "protein", "gene", "Gene", "assay", "Assay"
 ]
+
+# Absolute Spearman cutoff defining "no cross-platform correlation" (see Methods).
+CORR_CUTOFF = 0.1
 
 TRUTHY_VALUES = {"true", "t", "1", "yes", "y"}
 FALSY_VALUES = {"false", "f", "0", "no", "n"}
@@ -236,6 +252,89 @@ def extract_ids(df, id_col_candidates=POSSIBLE_ID_COLS, **series_kwargs):
         col = df.columns[0]
     return series_to_ids(df[col], **series_kwargs)
 
+def build_cis_trans_sets(data_dir):
+    """
+    Collect cis- and trans-pQTL identifier sets from studies that annotate locus type.
+
+    Returns a dict of normalized-identifier sets:
+      - "cis"  / "trans"           : Olink-based studies (Sun et al. combined cohort,
+                                     Hawkes et al. cis/trans files). These mirror the
+                                     studies used to build the collapsed no_pqtl flag,
+                                     now split by locus type instead of collapsed.
+      - "cis_somascan" / "trans_somascan" : SomaScan-based (Eldjarn et al. 2023), which
+                                     carries its own cis/trans column.
+
+    Significance thresholds match the R notebook (pqtl_overlap_and_plots.Rmd):
+      - Sun combined cohort: -log10(p) > -log10(1.7e-11)
+      - Hawkes trans:        -log10(p) > -log10(0.05 / (1651 * 2907))
+      - Hawkes cis:          all reported cis-pQTLs (already significance-filtered upstream)
+    Tokens include both gene/assay names and UniProt IDs so the downstream membership test
+    can match an assay by either key.
+    """
+    sets = {"cis": set(), "trans": set(), "cis_somascan": set(), "trans_somascan": set()}
+
+    # --- Sun et al. combined cohort (Olink): has a 'cis/trans' column ---
+    sun_path = data_dir / "sun_combined_cohort_pqtl.txt"
+    if sun_path.exists():
+        sun = pd.read_csv(sun_path, sep="\t", dtype=str)
+        logp = pd.to_numeric(sun.get("log10(p)"), errors="coerce")  # column is -log10(p)
+        sig = sun[logp > -np.log10(1.7e-11)]
+        ct_col = find_column(sig, ["cis/trans", "cis/\ntrans"])
+        gene_col = find_column(sig, ["Assay Target", "Assay.Target"])
+        uni_col = find_column(sig, ["Target UniProt", "Target.UniProt"])
+        if ct_col:
+            for _, row in sig.iterrows():
+                ct = str(row.get(ct_col, "")).strip().lower()
+                toks = set()
+                if gene_col:
+                    toks.update(tokenize_id_value(row.get(gene_col)))
+                if uni_col:
+                    toks.update(tokenize_id_value(row.get(uni_col)))
+                if not toks:
+                    continue
+                if "cis" in ct:
+                    sets["cis"].update(toks)
+                elif "trans" in ct:
+                    sets["trans"].update(toks)
+
+    # --- Hawkes et al. (Olink): cis and trans reported in separate files ---
+    hawkes_cis_path = data_dir / "hawkes_cis_pqtl.txt"
+    if hawkes_cis_path.exists():
+        hc = pd.read_csv(hawkes_cis_path, sep="\t", dtype=str)
+        pc = find_column(hc, ["PROTEIN", "Protein"])
+        if pc:
+            sets["cis"].update(series_to_ids(hc[pc]))
+
+    hawkes_trans_path = data_dir / "hawkes_trans_pqtl.txt"
+    if hawkes_trans_path.exists():
+        ht = pd.read_csv(hawkes_trans_path, sep="\t", dtype=str)
+        pmarg = pd.to_numeric(ht.get("P MARGINAL"), errors="coerce")  # column is -log10(p)
+        tp = find_column(ht, ["TARGET PROTEIN", "TARGET.PROTEIN"])
+        if tp:
+            keep = ht.loc[pmarg > -np.log10(0.05 / (1651 * 2907)), tp]
+            sets["trans"].update(series_to_ids(keep))
+
+    # --- Eldjarn et al. 2023 (SomaScan): has its own cis/trans column ---
+    eldjarn_path = data_dir / "eldjarn_et_al_nature_2023.xlsx"
+    if eldjarn_path.exists():
+        el = load_table(eldjarn_path)
+        if el is not None:
+            ct_col = find_column(el, ["cis/\ntrans", "cis/trans"])
+            uni_col = find_column(el, ["uniprot_id", "UniProt", "uniprot"])
+            if ct_col and uni_col:
+                for ct, uni in zip(el[ct_col], el[uni_col]):
+                    ct_s = str(ct).strip().lower()
+                    toks = set(tokenize_id_value(uni))
+                    if not toks:
+                        continue
+                    if "cis" in ct_s:
+                        sets["cis_somascan"].update(toks)
+                    elif "trans" in ct_s:
+                        sets["trans_somascan"].update(toks)
+
+    return sets
+
+
 # --- main --------------------------------------------------------------------
 
 def main():
@@ -329,6 +428,23 @@ def main():
             # Already created above; ensure dtype is boolean
             df[k] = df[k].astype(bool)
 
+    # no_corr must be the ABSOLUTE Spearman criterion (|rho| < 0.1), as described in the
+    # Methods and as implemented in pqtl_overlap_and_plots.Rmd. The flag stored in the input
+    # workbook was computed on the signed correlation (rho < 0.1), which also counts the 50
+    # assays with rho < -0.1 as "no correlation" and inflates the marginal from 538 to 588.
+    # The core set is identical either way (no core target has rho < -0.1), but the marginal
+    # feeds the permutation, the no_corr-vs-correlated comparison and the Figure 1c cells, so
+    # recompute it here rather than trusting the stored column.
+    if "olink_smpnorm_corr" in df.columns:
+        _corr = pd.to_numeric(df["olink_smpnorm_corr"], errors="coerce")
+        _recomputed = (_corr.abs() < CORR_CUTOFF).fillna(False)
+        _n_changed = int((_recomputed != df["no_corr"]).sum())
+        if _n_changed:
+            print(f"Note: recomputed no_corr as |rho| < {CORR_CUTOFF} "
+                  f"({_n_changed} assays differ from the stored column; "
+                  f"marginal {int(df['no_corr'].sum())} -> {int(_recomputed.sum())})")
+        df["no_corr"] = _recomputed
+
     # Define core_all_true: True only when all three flags are True
     df["core_all_true"] = df["no_pqtl"] & df["no_var"] & df["no_corr"]
     core_mask = df["core_all_true"]
@@ -349,8 +465,6 @@ def main():
     suhr2 = data_dir / "suhre_et_al_2024_nat_comms_2.xlsx"
     suhr3 = data_dir / "suhre_et_al_2024_nat_comms_3.xlsx"
     suhr_2025 = data_dir / "suhr_et_al_2025_nat_genetics.xlsx"
-    fan = first_existing_path(data_dir / "fan_et_al_2025.xlsx",
-                              data_dir / "fang_et_al_2025_medrxiv.xlsx")
     pietzner = data_dir / "pietzner_et_al_medrxiv_2025.xlsx"
     pietzner_map = data_dir / "pietzner_et_al_id_mapping.xlsx"
     xu = data_dir / "xu_et_al_nat_comms.xlsx"
@@ -418,7 +532,6 @@ def main():
     suhr2_df = load_table(suhr2) if suhr2.exists() else None
     suhr3_df = load_table(suhr3) if suhr3.exists() else None
     suhr_2025_df = load_table(suhr_2025) if suhr_2025.exists() else None
-    fan_df = load_table(fan) if fan.exists() else None
     pietzner_df = load_table(pietzner) if pietzner.exists() else None
     seer_map_df = load_table(pietzner_map) if pietzner_map.exists() else None
     xu_df = load_table(xu) if xu.exists() else None
@@ -439,25 +552,6 @@ def main():
         suhr_ids |= extract_ids(suhr3_df)
     # Extract IDs from Suhre 2025 study separately
     suhr_2025_ids = extract_ids(suhr_2025_df) if suhr_2025_df is not None else set()
-    fan_ids = set()
-    if fan_df is not None:
-        fan_id_col = find_column(fan_df, POSSIBLE_ID_COLS)
-        if fan_id_col:
-            fan_ids = extract_ids(fan_df)
-        else:
-            fan_ens_col = find_column(fan_df, ["Ensembl_ID", "ensembl_id", "ensembl", "ens"])
-            if fan_ens_col and ensembl_to_uniprot:
-                fan_df[fan_ens_col] = fan_df[fan_ens_col].apply(normalize_ensembl_id)
-                for ens in fan_df[fan_ens_col]:
-                    if not ens:
-                        continue
-                    mapped = ensembl_to_uniprot.get(ens)
-                    if mapped:
-                        fan_ids.update(mapped)
-            if not fan_ids:
-                gene_col = find_column(fan_df, ["gene", "Gene"])
-                if gene_col:
-                    fan_ids = series_to_ids(fan_df[gene_col])
     # Seer ID -> UniProt mapping for Pietzner plasma study
     seer_to_uniprot = {}
     if seer_map_df is not None:
@@ -747,9 +841,6 @@ def main():
     # Combined plasma pQTL flag (any plasma source)
     df["pqtl_any_plasma"] = df[plasma_pqtl_cols].any(axis=1)
 
-    # Tissue pQTL evidence from Fan et al.
-    df["pqtl_tissue_fan"] = df["protein_id"].apply(lambda x: lookup_in_set(x, fan_ids))
-
     # HPA annotations - check both UniProt ID and gene symbol
     def lookup_hpa(row, id_set):
         """Check if protein is in HPA set by UniProt ID or gene symbol."""
@@ -803,13 +894,63 @@ def main():
     df["hpa_protein_classes_str"] = df["hpa_protein_classes"].apply(lambda x: ";".join(sorted(x)) if x else "")
     df["hpa_n_classes"] = df["hpa_protein_classes"].apply(len)
 
+    # HPA secretome category (one per target) and the inducible signalling class.
+    df["hpa_secretome_category"] = [
+        ac.secretome_category(f, l)
+        for f, l in zip(df["hpa_secretome_function_str"], df["hpa_secretome_location_str"])
+    ]
+    df["inducible_signalling"] = df["hpa_secretome_function_str"].apply(ac.is_inducible)
+
+    # ----------------------------
+    # cis vs trans pQTL split
+    # ----------------------------
+    # Instead of carrying only the collapsed no_pqtl flag, record whether each assay has a
+    # cis- and/or trans-pQTL. Olink-based (Sun, Hawkes) and SomaScan-based (Eldjarn) locus
+    # types are kept in separate columns so the two platforms are never conflated.
+    cis_trans_sets = build_cis_trans_sets(data_dir)
+
+    def make_locus_flag(id_set):
+        if not id_set:
+            return pd.Series(False, index=df.index)
+        def _hit(row):
+            for key in (row.get("protein_id", ""), row.get("Assay", ""), row.get("gene_symbol", "")):
+                if normalize_identifier(key) in id_set:
+                    return True
+            return False
+        return df.apply(_hit, axis=1)
+
+    df["pqtl_cis"] = make_locus_flag(cis_trans_sets["cis"])
+    df["pqtl_trans"] = make_locus_flag(cis_trans_sets["trans"])
+    df["pqtl_cis_somascan"] = make_locus_flag(cis_trans_sets["cis_somascan"])
+    df["pqtl_trans_somascan"] = make_locus_flag(cis_trans_sets["trans_somascan"])
+    print(
+        "cis/trans pQTL annotation: "
+        f"Olink cis={int(df['pqtl_cis'].sum())}, Olink trans={int(df['pqtl_trans'].sum())}, "
+        f"SomaScan cis={int(df['pqtl_cis_somascan'].sum())}, SomaScan trans={int(df['pqtl_trans_somascan'].sum())}"
+    )
+
+    # ----------------------------
+    # Positively named, user-facing flag columns (inverted no_* booleans)
+    # ----------------------------
+    # The internal no_* flags drive core_all_true; the supplementary table should read in
+    # positive terms. We preserve NA where the underlying measurement is missing rather than
+    # implying e.g. "correlated" for an assay that has no SomaScan correlation at all.
+    df["pqtl_detected"] = (~df["no_pqtl"]).astype("boolean")
+
+    var_positive = (~df["no_var"]).astype("boolean")
+    var_positive[df["Residual...All"].isna()] = pd.NA
+    df["variance_explained_ge_1pct"] = var_positive
+
+    corr_positive = (~df["no_corr"]).astype("boolean")
+    corr_positive[df["olink_smpnorm_corr"].isna()] = pd.NA
+    df["soma_olink_correlated"] = corr_positive
+
     # ----------------------------
     # Summarize proportions and perform Fisher's exact test
     # ----------------------------
     # Annotations to report: each tuple is (column_name, description, type)
     annotations = [
         ("in_gtex", "Any GTEx tissue", "bool"),
-        ("gtex_n_tissues", "Number of GTEx tissues", "numeric"),
         ("in_plasma_evidence", "Plasma Peptide Atlas detection (MS mapping or canonical)", "bool"),
         ("pqtl_plasma_niu", "plasma pQTL (niu)", "bool"),
         ("pqtl_plasma_suhr", "plasma pQTL (suhr 2024)", "bool"),
@@ -818,14 +959,15 @@ def main():
         ("pqtl_plasma_xu", "plasma pQTL (xu)", "bool"),
         ("pqtl_plasma_eldjarn", "plasma pQTL (eldjarn, SomaScan)", "bool"),
         ("pqtl_any_plasma", "any plasma pQTL (niu, suhr, suhr_2025, pietzner, xu)", "bool"),
-        ("pqtl_tissue_fan", "tissue pQTL (fan)", "bool"),
+        ("pqtl_cis", "cis-pQTL (Olink: Sun, Hawkes)", "bool"),
+        ("pqtl_trans", "trans-pQTL (Olink: Sun, Hawkes)", "bool"),
+        ("pqtl_cis_somascan", "cis-pQTL (SomaScan: Eldjarn)", "bool"),
+        ("pqtl_trans_somascan", "trans-pQTL (SomaScan: Eldjarn)", "bool"),
         ("hpa_secreted", "HPA secreted protein", "bool"),
-        ("hpa_n_classes", "HPA number of protein classes", "numeric")
+        ("inducible_signalling", "Inducible signalling protein (HPA secretome function)", "bool"),
     ]
     for col, desc in hartle_lod_columns:
         annotations.append((col, desc, "numeric"))
-    for col, desc in hartle_pqtl_columns:
-        annotations.append((col, desc, "bool"))
 
     report_rows = []
     # Define mask for proteins outside the core set
@@ -834,14 +976,28 @@ def main():
     def safe_fisher(a, b, c, d):
         """
         Run Fisher's exact test on contingency table [[a,b],[c,d]].
-        Returns dict with odds_ratio and p_value if scipy is available and test succeeds.
-        Otherwise returns None.
+        Returns dict with:
+          - odds_ratio: the (unconditional) sample odds ratio from scipy.stats.fisher_exact
+          - p_value:    the Fisher two-sided exact p-value
+          - or_ci_low / or_ci_high: the exact 95% confidence interval for the odds ratio,
+            obtained from the conditional-MLE estimator
+            (scipy.stats.contingency.odds_ratio(...).confidence_interval(0.95)).
+        The point estimate (sample OR) and Fisher p-value are unchanged from earlier
+        versions so headline numbers stay identical; the CI is added on top.
+        Returns None if scipy is unavailable or the test fails.
         """
         if not FISHER_AVAILABLE:
             return None
         try:
-            OR, p = fisher_exact([[a,b],[c,d]])
-            return {"odds_ratio": OR, "p_value": p}
+            OR, p = fisher_exact([[a, b], [c, d]])
+            ci_low, ci_high = (None, None)
+            if OR_CI_AVAILABLE:
+                try:
+                    ci = conditional_odds_ratio([[a, b], [c, d]]).confidence_interval(0.95)
+                    ci_low, ci_high = float(ci.low), float(ci.high)
+                except Exception:
+                    ci_low, ci_high = (None, None)
+            return {"odds_ratio": OR, "p_value": p, "or_ci_low": ci_low, "or_ci_high": ci_high}
         except Exception:
             return None
 
@@ -882,9 +1038,47 @@ def main():
         except Exception:
             return None
 
-    # Print a short summary comparing proportions in the core set vs other proteins
+    # Tidy collector for the full enrichment report (boolean, GTEx tissue, HPA class,
+    # HPA secretome function). One row per tested feature; exported to CSV at the end so
+    # the manuscript / response letter can cite OR, 95% CI, raw Fisher p and BH q directly.
+    export_rows = []
+
+    def fmt_ci(orr_dict):
+        """Format a 95% CI '[low, high]' string from a safe_fisher result dict."""
+        if not orr_dict:
+            return "nan"
+        lo = orr_dict.get("or_ci_low")
+        hi = orr_dict.get("or_ci_high")
+        if lo is None or hi is None:
+            return "nan"
+        lo_s = "inf" if np.isinf(lo) else f"{lo:.3g}"
+        hi_s = "inf" if np.isinf(hi) else f"{hi:.3g}"
+        return f"[{lo_s}, {hi_s}]"
+
+    def add_export_row(group, feature, core_pos, core_n, other_pos, other_n,
+                       core_prop, other_prop, fisher, q_value):
+        """Append one tidy record to export_rows (p = raw Fisher, q = BH FDR)."""
+        export_rows.append({
+            "analysis_group": group,
+            "feature": feature,
+            "core_pos": int(core_pos),
+            "core_n": int(core_n),
+            "other_pos": int(other_pos),
+            "other_n": int(other_n),
+            "core_prop": core_prop,
+            "other_prop": other_prop,
+            "odds_ratio": fisher["odds_ratio"] if fisher else None,
+            "or_ci_low": fisher.get("or_ci_low") if fisher else None,
+            "or_ci_high": fisher.get("or_ci_high") if fisher else None,
+            "p_value_fisher": fisher["p_value"] if fisher else None,
+            "q_value_bh": q_value,
+        })
+
+    # Print a short summary comparing proportions in the core set vs other proteins.
+    # Note on terminology: p = raw two-sided Fisher exact p-value; q = Benjamini-Hochberg
+    # FDR-adjusted value (applied within each analysis group). These are kept distinct.
     print("\nProportion summary (core_all_true=True) vs (others):")
-    
+
     # Collect all p-values for FDR correction
     all_pvalues_bool = []
     
@@ -907,9 +1101,8 @@ def main():
             other_prop = other_pos / other_n if other_n>0 else np.nan
             fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos)
             pval = fisher["p_value"] if fisher else None
-            orr = fisher["odds_ratio"] if fisher else None
             all_pvalues_bool.append(pval)
-            report_rows.append((col, desc, core_prop, other_prop, core_n, other_n, {"odds_ratio": orr, "p_value": pval}, None))
+            report_rows.append((col, desc, core_prop, other_prop, core_n, other_n, fisher, None))
     
     # Apply FDR correction to boolean annotations
     adj_pvals_bool = apply_fdr_correction(all_pvalues_bool)
@@ -922,13 +1115,19 @@ def main():
             continue
         if adj_pvals_bool:
             report_rows[i] = (col, desc, rest[0], rest[1], rest[2], rest[3], rest[4], adj_pvals_bool[bool_idx])
-        pval = rest[4]["p_value"] if rest[4] else None
-        orr = rest[4]["odds_ratio"] if rest[4] else None
+        fisher = rest[4]
+        pval = fisher["p_value"] if fisher else None
+        orr = fisher["odds_ratio"] if fisher else None
         p_adj = adj_pvals_bool[bool_idx] if adj_pvals_bool else None
         orr_str = f"{orr:.3g}" if orr is not None else "nan"
         pval_str = f"{pval:.3g}" if pval is not None else "nan"
         p_adj_str = f"{p_adj:.3g}" if p_adj is not None else "nan"
-        print(f"- {desc}: prop(core)={rest[0]:.3f} ({int(rest[0]*rest[2])}/{rest[2]}), prop(other)={rest[1]:.3f} ({int(rest[1]*rest[3])}/{rest[3]}), OR={orr_str}, p={pval_str}, p_adj={p_adj_str}")
+        core_n, other_n = rest[2], rest[3]
+        core_pos = int(round(rest[0] * core_n))
+        other_pos = int(round(rest[1] * other_n))
+        print(f"- {desc}: prop(core)={rest[0]:.3f} ({core_pos}/{core_n}), prop(other)={rest[1]:.3f} ({other_pos}/{other_n}), OR={orr_str} CI95={fmt_ci(fisher)}, p(Fisher)={pval_str}, q(BH)={p_adj_str}")
+        add_export_row("boolean", desc, core_pos, core_n, other_pos, other_n,
+                       rest[0], rest[1], fisher, p_adj)
         bool_idx += 1
 
     # GTEx tissue-specific summary
@@ -957,10 +1156,9 @@ def main():
                         core_prop = (core_pos / core_n) if core_n else np.nan
                         other_prop = (other_pos / other_n) if other_n else np.nan
                         fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos) if core_n and other_n else None
-                        orr = fisher["odds_ratio"] if fisher else None
                         pval = fisher["p_value"] if fisher else None
                         tissue_pvals.append(pval)
-                        tissue_stats.append((total_pos, "Reproductive", core_pos, other_pos, core_prop, other_prop, orr, pval))
+                        tissue_stats.append((total_pos, "Reproductive", core_pos, other_pos, core_prop, other_prop, fisher))
                     skip_tissues.add("Reproductive")
                     skip_tissues.add("Male")
                     skip_tissues.add("Female")
@@ -977,16 +1175,17 @@ def main():
             core_prop = (core_pos / core_n) if core_n else np.nan
             other_prop = (other_pos / other_n) if other_n else np.nan
             fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos) if core_n and other_n else None
-            orr = fisher["odds_ratio"] if fisher else None
             pval = fisher["p_value"] if fisher else None
             tissue_pvals.append(pval)
-            tissue_stats.append((total_pos, tissue, core_pos, other_pos, core_prop, other_prop, orr, pval))
-        
+            tissue_stats.append((total_pos, tissue, core_pos, other_pos, core_prop, other_prop, fisher))
+
         # Apply FDR correction
         tissue_adj_pvals = apply_fdr_correction(tissue_pvals)
-        
+
         # Print with adjusted p-values
-        for idx, (_, tissue, core_pos, other_pos, core_prop, other_prop, orr, pval) in enumerate(sorted(tissue_stats, reverse=True)):
+        for idx, (_, tissue, core_pos, other_pos, core_prop, other_prop, fisher) in enumerate(sorted(tissue_stats, key=lambda r: r[0], reverse=True)):
+            orr = fisher["odds_ratio"] if fisher else None
+            pval = fisher["p_value"] if fisher else None
             core_prop_str = f"{core_prop:.3f}" if not np.isnan(core_prop) else "nan"
             other_prop_str = f"{other_prop:.3f}" if not np.isnan(other_prop) else "nan"
             orr_str = f"{orr:.3g}" if orr is not None else "nan"
@@ -995,92 +1194,32 @@ def main():
             original_idx = next(i for i, (_, t, *_) in enumerate(tissue_stats) if t == tissue)
             p_adj = tissue_adj_pvals[original_idx] if tissue_adj_pvals else None
             p_adj_str = f"{p_adj:.3g}" if p_adj is not None else "nan"
-            print(f"  - {tissue}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}, p_adj={p_adj_str}")
+            print(f"  - {tissue}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str} CI95={fmt_ci(fisher)}, p(Fisher)={pval_str}, q(BH)={p_adj_str}")
+            add_export_row("gtex_tissue", tissue, core_pos, core_n, other_pos, other_n,
+                           core_prop, other_prop, fisher, p_adj)
 
-    # HPA protein class-specific summary
-    if protein_classes_by_id:
-        print("\nHPA Protein class enrichment (sorted by total proteins, showing top 30):")
-        all_classes = set()
-        for classes_set in df["hpa_protein_classes"]:
-            all_classes.update(classes_set)
-        
-        class_stats = []
-        class_pvals = []
-        core_n = core_mask.sum()
-        other_n = other_mask.sum()
-        core_classes = df.loc[core_mask, "hpa_protein_classes"]
-        other_classes = df.loc[other_mask, "hpa_protein_classes"]
-        
-        for pclass in all_classes:
-            core_pos = core_classes.apply(lambda x: pclass in x).sum()
-            other_pos = other_classes.apply(lambda x: pclass in x).sum()
-            total_pos = core_pos + other_pos
-            if total_pos == 0:
-                continue
-            core_prop = (core_pos / core_n) if core_n else np.nan
-            other_prop = (other_pos / other_n) if other_n else np.nan
-            fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos) if core_n and other_n else None
-            orr = fisher["odds_ratio"] if fisher else None
-            pval = fisher["p_value"] if fisher else None
-            class_pvals.append(pval)
-            class_stats.append((total_pos, pclass, core_pos, other_pos, core_prop, other_prop, orr, pval))
-        
-        # Apply FDR correction
-        class_adj_pvals = apply_fdr_correction(class_pvals)
-        
-        # Show top 30 classes by total count
-        for idx, (_, pclass, core_pos, other_pos, core_prop, other_prop, orr, pval) in enumerate(sorted(class_stats, reverse=True)[:30]):
-            core_prop_str = f"{core_prop:.3f}" if not np.isnan(core_prop) else "nan"
-            other_prop_str = f"{other_prop:.3f}" if not np.isnan(other_prop) else "nan"
-            orr_str = f"{orr:.3g}" if orr is not None else "nan"
-            pval_str = f"{pval:.3g}" if pval is not None else "nan"
-            # Find original index for adj_pval
-            original_idx = next(i for i, (_, pc, *_) in enumerate(class_stats) if pc == pclass)
-            p_adj = class_adj_pvals[original_idx] if class_adj_pvals else None
-            p_adj_str = f"{p_adj:.3g}" if p_adj is not None else "nan"
-            print(f"  - {pclass}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}, p_adj={p_adj_str}")
+    # ----------------------------
+    # Export the tidy enrichment report (with OR 95% CIs, raw p and BH q)
+    # ----------------------------
+    results_dir = data_dir.parent / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    if export_rows:
+        report_df = pd.DataFrame(export_rows, columns=[
+            "analysis_group", "feature", "core_pos", "core_n", "other_pos", "other_n",
+            "core_prop", "other_prop", "odds_ratio", "or_ci_low", "or_ci_high",
+            "p_value_fisher", "q_value_bh",
+        ])
+        report_path = results_dir / "enrichment_report.csv"
+        report_df.to_csv(report_path, index=False)
+        print("\nEnrichment report (OR, 95% CI, p, q) written to:", report_path)
 
-    # HPA secretome function enrichment
-    if secretome_function_by_id:
-        print("\nHPA Secretome function enrichment:")
-        all_functions = set()
-        for functions_set in df["hpa_secretome_function"]:
-            all_functions.update(functions_set)
-        
-        function_stats = []
-        function_pvals = []
-        core_n = core_mask.sum()
-        other_n = other_mask.sum()
-        core_functions = df.loc[core_mask, "hpa_secretome_function"]
-        other_functions = df.loc[other_mask, "hpa_secretome_function"]
-        
-        for func in all_functions:
-            core_pos = core_functions.apply(lambda x: func in x).sum()
-            other_pos = other_functions.apply(lambda x: func in x).sum()
-            total_pos = core_pos + other_pos
-            if total_pos == 0:
-                continue
-            core_prop = (core_pos / core_n) if core_n else np.nan
-            other_prop = (other_pos / other_n) if other_n else np.nan
-            fisher = safe_fisher(core_pos, core_n-core_pos, other_pos, other_n-other_pos) if core_n and other_n else None
-            orr = fisher["odds_ratio"] if fisher else None
-            pval = fisher["p_value"] if fisher else None
-            function_pvals.append(pval)
-            function_stats.append((total_pos, func, core_pos, other_pos, core_prop, other_prop, orr, pval))
-        
-        # Apply FDR correction
-        function_adj_pvals = apply_fdr_correction(function_pvals)
-        
-        for idx, (_, func, core_pos, other_pos, core_prop, other_prop, orr, pval) in enumerate(sorted(function_stats, reverse=True)):
-            core_prop_str = f"{core_prop:.3f}" if not np.isnan(core_prop) else "nan"
-            other_prop_str = f"{other_prop:.3f}" if not np.isnan(other_prop) else "nan"
-            orr_str = f"{orr:.3g}" if orr is not None else "nan"
-            pval_str = f"{pval:.3g}" if pval is not None else "nan"
-            # Find original index for adj_pval
-            original_idx = next(i for i, (_, f, *_) in enumerate(function_stats) if f == func)
-            p_adj = function_adj_pvals[original_idx] if function_adj_pvals else None
-            p_adj_str = f"{p_adj:.3g}" if p_adj is not None else "nan"
-            print(f"  - {func}: core={core_pos}/{core_n} ({core_prop_str}), other={other_pos}/{other_n} ({other_prop_str}), OR={orr_str}, p={pval_str}, p_adj={p_adj_str}")
+    # ----------------------------
+    # Sanity checks
+    # ----------------------------
+    n_core = int(core_mask.sum())
+    assert n_core == 96, f"Expected 96 core proteins, found {n_core}"
+    assert int((~core_mask).sum()) == 2827, "Expected 2,827 non-core proteins"
+    print(f"Sanity check passed: core n = {n_core}, other n = {int((~core_mask).sum())}")
 
     # ----------------------------
     # Save annotated file back to data directory

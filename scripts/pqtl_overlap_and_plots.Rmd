@@ -67,6 +67,22 @@ all_prot <- unique(c(
   hawkes_cis_prot, hawkes_trans_prot,
   cai_non_eur_prot, dhindas_exwas_prot
 ))
+
+# --- cis vs trans pQTL split -------------------------------------------------
+# Carry the locus type (cis/trans) instead of only the collapsed no_pqtl flag.
+# Sun's combined cohort reports a cis/trans column; Hawkes provides cis and trans
+# in separate files (collected above). SomaScan (Eldjarn) cis/trans are added in the
+# Python annotator (ms_qtl_overlap), where the supplementary table is written.
+sun_cis_prot <- sun_comb %>%
+  filter(log10.p. > -log10(1.7e-11), cis.trans == "cis") %>%
+  pull(Assay.Target) %>% unique() %>% tolower()
+
+sun_trans_prot <- sun_comb %>%
+  filter(log10.p. > -log10(1.7e-11), cis.trans == "trans") %>%
+  pull(Assay.Target) %>% unique() %>% tolower()
+
+cis_prot   <- unique(c(sun_cis_prot, hawkes_cis_prot))
+trans_prot <- unique(c(sun_trans_prot, hawkes_trans_prot))
 ```
 
 ## 2. Olink metadata & pQTL status
@@ -77,7 +93,9 @@ olink_exp <- assay_meta$Assay %>% tolower()
 olink_no_pqtl_names <- olink_exp[!olink_exp %in% all_prot]
 
 comb_data <- assay_meta %>%
-  mutate(no_pqtl = tolower(Assay) %in% olink_no_pqtl_names)
+  mutate(no_pqtl    = tolower(Assay) %in% olink_no_pqtl_names,
+         pqtl_cis   = tolower(Assay) %in% cis_prot,
+         pqtl_trans = tolower(Assay) %in% trans_prot)
 
 olink_no_pqtl <- comb_data %>% filter(no_pqtl)
 ```
@@ -125,9 +143,35 @@ comb_data <- comb_data %>%
 comb_data <- comb_data %>% mutate(no_corr = abs(olink_smpnorm_corr) < 0.1,
                      no_var = Residual...All>0.99)
 
-comb_data <- comb_data %>% group_by(Assay) %>% 
+# IMPORTANT (count reconciliation):
+# The Eldjarn correlation join (chunk 3) expands comb_data to one row per Olink-SomaScan
+# seqid pair, so assays with several SomaScan aptamers appear multiple times. The
+# slice_max() below collapses back to ONE representative row per assay and therefore
+# CHANGES the counts: any tally taken before this step double-counts multi-aptamer assays.
+# All downstream counts/figures MUST be computed from this deduplicated table.
+#   pre-dedup  (expanded): no_var = 418, no_pqtl = 354, no_var & no_pqtl = 288, union = 490
+#   post-dedup (per assay): no_var = 411, no_pqtl = 354, no_var & no_pqtl = 283, union = 482
+# The Figure 1a legend values (488 / 354) correspond to the PRE-deduplication stage and are
+# stale; the main-text values (411 / 283) correspond to this POST-deduplication table.
+# Figure 1a should be regenerated from this code so figure, text and code all use the single
+# per-assay definition (n = nrow(comb_data) = 2,923).
+#
+# Note on the representative row: slice_max(order_by = olink_smpnorm_corr) keeps the most
+# POSITIVE correlation per assay. Keeping the strongest |correlation| (abs()) would be more
+# principled (an assay only fails the correlation filter if even its best aptamer is weak),
+# but the triple intersection (the 96 core targets) is invariant to this choice.
+comb_data <- comb_data %>% group_by(Assay) %>%
   slice_max(order_by = olink_smpnorm_corr, n = 1, with_ties = FALSE) %>%
   ungroup()
+
+# Reconciliation summary printed from the deduplicated, per-assay table.
+cat(sprintf(
+  "Per-assay counts (n = %d): no_pqtl = %d, no_var = %d, no_corr = %d, no_var & no_pqtl = %d, union = %d, core(all three) = %d\n",
+  nrow(comb_data), sum(comb_data$no_pqtl), sum(comb_data$no_var, na.rm = TRUE),
+  sum(comb_data$no_corr, na.rm = TRUE),
+  sum(comb_data$no_var & comb_data$no_pqtl, na.rm = TRUE),
+  sum(comb_data$no_var | comb_data$no_pqtl, na.rm = TRUE),
+  sum(comb_data$no_var & comb_data$no_pqtl & comb_data$no_corr, na.rm = TRUE)))
 
 tidy_comb <- comb_data %>%
   pivot_longer(cols = c(no_pqtl, no_corr, no_var),
@@ -141,7 +185,7 @@ tidy_comb <- comb_data %>%
 tidy_comb %>%
   count(Sets, name = "n") %>%
   mutate(
-    pct = n / 2923 * 100,
+    pct = n / nrow(comb_data) * 100,   # denominator from the deduplicated table, not hardcoded
     label = sprintf("%d (%.1f%%)", n, pct)
   ) %>%
   ggplot(aes(x = Sets, y = n)) +
@@ -166,6 +210,11 @@ tidy_comb %>%
 
 ## 6. Overlap between no variance & no pQTL
 ```{r venn}
+# This Venn is drawn from the deduplicated (per-assay) comb_data, so its circle/overlap
+# counts are the reconciled post-dedup values that match the main text:
+#   No Var = 411, No pQTL = 354, overlap (No Var & No pQTL) = 283.
+# These supersede the stale Figure 1a legend values (488 / 354), which were produced before
+# the slice_max() deduplication in chunk 5 (see the note there).
 set_no_var  <- which(comb_data$no_var)
 set_no_pqtl <- which(comb_data$no_pqtl)
 
