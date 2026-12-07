@@ -1,5 +1,5 @@
 # File:    plot_abundance_by_correlation.R
-# Purpose: Supplementary Figure 2, relative abundance rank and below-LOD percentage for
+# Purpose: Supplementary Figure 1c and 1d, relative abundance rank and below-LOD percentage for
 #          targets with versus without an Olink-SomaScan correlation.
 # Inputs:  results/abundance_by_correlation.csv (written by abundance_by_correlation.py)
 # Usage:   Rscript scripts/plot_abundance_by_correlation.R

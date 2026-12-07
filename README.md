@@ -67,7 +67,7 @@ Every script writes to `results/` and prints its key numbers.
 | `abundance_by_correlation.py` | Relative abundance rank and below-LOD percentage for targets with versus without an Olink–SomaScan correlation (Mann-Whitney) | `results/abundance_by_correlation_stats.csv`, `results/abundance_by_correlation.csv` |
 | `supplementary_table.py` | Builds the Supplementary Table | `results/Supplementary_Table.xlsx` |
 | `plot_permutation_threshold.R` | Supplementary Figure 1a and 1b | `results/permutation_null_distribution_R.pdf`, `results/threshold_sensitivity_R.pdf` |
-| `plot_abundance_by_correlation.R` | Supplementary Figure 2a and 2b | `results/abundance_rank_R.pdf`, `results/below_lod_by_correlation_R.pdf` |
+| `plot_abundance_by_correlation.R` | Supplementary Figure 1c and 1d | `results/abundance_rank_R.pdf`, `results/below_lod_by_correlation_R.pdf` |
 | `pqtl_overlap_and_plots.Rmd` | Figure 1a–d and the count reconciliation | figures, printed counts |
 | `analysis_common.py` | Shared loaders, cutoffs, secretome rules and the Fisher helper. Imported, not run | – |
 

@@ -2,7 +2,7 @@
 # File: abundance_by_correlation.py
 # Purpose: relative abundance rank and proportion of samples below the limit of detection
 #          for targets with versus without an Olink-SomaScan correlation (Supplementary
-#          Figure 2).
+#          Figure 1c and 1d).
 # Usage:   python abundance_by_correlation.py [--data-dir DIR]
 # Outputs: results/abundance_by_correlation_stats.csv, results/abundance_by_correlation.csv
 
