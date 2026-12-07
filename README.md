@@ -44,7 +44,7 @@ python scripts/threshold_sensitivity.py
 python scripts/secretome_category.py
 python scripts/core96_evidence_table.py
 python scripts/plasma_detection.py
-python scripts/abundance_core_vs_other.py
+python scripts/abundance_and_lod.py
 python scripts/supplementary_table.py
 Rscript scripts/plot_permutation_threshold.R
 Rscript scripts/plot_abundance_core_vs_other.R
@@ -64,7 +64,7 @@ Every script writes to `results/` and prints its key numbers.
 | `secretome_category.py` | Counts the HPA secretome categories in the core set and the comparison set | `results/category_counts.csv` |
 | `core96_evidence_table.py` | One row per core target with its criteria, plasma evidence, measurement properties and evidence group | `results/core96_evidence.csv`/`.xlsx`, `results/core96_evidence_groups.csv` |
 | `plasma_detection.py` | Below-LOD percentage, core versus comparison set (Mann-Whitney), and the Hartley et al. 2025 multi-tissue values for the core targets | `results/plasma_detection_stats.csv` |
-| `abundance_core_vs_other.py` | Relative abundance rank and below-LOD percentage, core 96 versus comparison set (Mann-Whitney) | `results/abundance_core_vs_other_stats.csv`, `results/abundance_core_vs_other.csv` |
+| `abundance_and_lod.py` | Relative abundance rank and below-LOD percentage (Mann-Whitney), grouped by core-set membership and, separately, by cross-platform correlation | `results/abundance_and_lod_stats.csv`, `results/abundance_and_lod.csv` |
 | `supplementary_table.py` | Builds the Supplementary Table | `results/Supplementary_Table.xlsx` |
 | `plot_permutation_threshold.R` | Supplementary Figure 1a and 1b | `results/permutation_null_distribution_R.pdf`, `results/threshold_sensitivity_R.pdf` |
 | `plot_abundance_core_vs_other.R` | Supplementary Figure 1c and 1d | `results/abundance_rank_R.pdf`, `results/below_lod_core_vs_other_R.pdf` |

@@ -1,0 +1,5 @@
+grouping,measure,label,group_1,n_1,median_1,q1_1,q3_1,group_2,n_2,median_2,q1_2,q3_2,mannwhitney_p
+core_96,abundance_rank_olink,Relative abundance rank (Olink),Core 96,96,0.6982501495,0.364983098,0.837194273,Other targets,1746,0.9877709285,0.737969775,1.0,5.486659565885906e-20
+core_96,below_lod_pct,Samples below LOD [%],Core 96,96,6.95,5.79,7.17,Other targets,2823,4.05,2.26,6.31,5.433587222028086e-22
+cross_platform_correlation,abundance_rank_olink,Relative abundance rank (Olink),No correlation,538,0.55856035,0.36209982075,0.7365778485000001,Correlated,1304,0.999801153,0.9568005565,1.0,9.063427342134267e-196
+cross_platform_correlation,below_lod_pct,Samples below LOD [%],No correlation,537,4.07,2.46,6.65,Correlated,1301,2.98,1.9,4.44,1.203158383018708e-18

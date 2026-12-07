@@ -1,7 +1,7 @@
 # File:    plot_abundance_core_vs_other.R
 # Purpose: Supplementary Figure 1c and 1d, relative abundance rank and below-LOD percentage for
 #          the core 96 versus the comparison set.
-# Inputs:  results/abundance_core_vs_other.csv (written by abundance_core_vs_other.py)
+# Inputs:  results/abundance_and_lod.csv (written by abundance_and_lod.py)
 # Usage:   Rscript scripts/plot_abundance_core_vs_other.R
 # Outputs: results/abundance_rank_R.pdf, results/below_lod_core_vs_other_R.pdf
 
@@ -23,7 +23,7 @@ base_theme <- theme_bw() +
         legend.position = "none",
         panel.grid.minor = element_blank())
 
-dat <- read_csv(file.path(res, "abundance_core_vs_other.csv"), show_col_types = FALSE) %>%
+dat <- read_csv(file.path(res, "abundance_and_lod.csv"), show_col_types = FALSE) %>%
   mutate(group = factor(ifelse(in_core_96, "Core 96", "Other targets"),
                         levels = c("Core 96", "Other targets")))
 

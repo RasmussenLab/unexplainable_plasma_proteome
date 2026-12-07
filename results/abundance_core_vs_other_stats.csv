@@ -1,3 +1,0 @@
-measure,label,n_core,median_core,q1_core,q3_core,n_other,median_other,q1_other,q3_other,mannwhitney_p
-abundance_rank_olink,Relative abundance rank (Olink),96,0.6982501495,0.364983098,0.837194273,1746,0.9877709285,0.737969775,1.0,5.486659565885906e-20
-below_lod_pct,Samples below LOD [%],96,6.95,5.79,7.17,2823,4.05,2.26,6.31,5.433587222028086e-22
