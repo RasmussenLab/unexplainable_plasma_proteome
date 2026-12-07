@@ -2,7 +2,7 @@
 # File: ms_qtl_overlap.py
 # Purpose: annotate olink assay file with GTEx/plasma/pQTL evidence and compare proportions
 # Usage: python ms_qtl_overlap.py [--data-dir /path/to/data] [--infile olink_assay_summary_evidence_inaccuracies.xlsx]
-# Outputs: annotated Excel in data/annotated_olink_assay_with_evidence.xlsx and printed summary
+# Outputs: data/<infile stem>_annotated_with_evidence.xlsx, results/enrichment_report.csv
 
 import argparse
 from pathlib import Path

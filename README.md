@@ -67,8 +67,6 @@ Every script writes to `results/` and prints its key numbers.
 | `pqtl_overlap_and_plots.Rmd` | Figure 1a–d and the count reconciliation | figures, printed counts |
 | `analysis_common.py` | Shared loaders, cutoffs, secretome rules and the Fisher helper. Imported, not run | – |
 
-Not used in the manuscript: `go_cc_analysis.R`, `plot_go_results.R`, `compare_tissue_atlases.py`.
-
 ### Evidence groups
 
 Each core target is assigned to exactly one group, first match wins:
