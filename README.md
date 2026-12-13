@@ -20,8 +20,10 @@ highest Olink–SomaScan correlation (`slice_max` in `pqtl_overlap_and_plots.Rmd
 | No pQTL | no cis- or trans-pQTL in Sun 2023, Eldjarn 2023, Hawkes 2025, Dhindsa 2023 or Cai 2025 |
 | No SomaScan correlation | absolute Olink–SomaScan Spearman rho < 0.1 (Eldjarn et al. 2023) |
 
-Core set = all three true (n = 96). Comparison set = the remaining 2,827 assays. Targets
-without SomaScan data cannot be in the core set.
+Core set = all three true (n = 96). Targets without SomaScan data cannot be in the core
+set, so the enrichment tests compare the core set with the remaining 1,746 assays measured
+on both platforms (`--comparison-universe both-platforms`); passing `all` instead uses all
+2,827 remaining assays.
 
 Odds ratios are from Fisher's exact tests with exact conditional 95% confidence intervals
 and two-sided p-values. Benjamini-Hochberg q-values are reported for the GTEx tissue tests.
@@ -37,7 +39,7 @@ unzip -d data data/dhindas_exwas_pqtl_trim.txt.zip
 ## Run order
 
 ```
-python scripts/ms_qtl_overlap            # annotates the assay table, writes the enrichment report
+python scripts/ms_qtl_overlap --comparison-universe both-platforms   # annotates the assay table, writes the enrichment report
 python scripts/core_set_counts.py
 python scripts/permutation_intersection.py
 python scripts/threshold_sensitivity.py

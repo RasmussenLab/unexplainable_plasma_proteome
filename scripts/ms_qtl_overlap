@@ -345,6 +345,8 @@ def main():
     p.add_argument("--data-dir", default=None, help="path to data folder (default: repo/data or ../data)")
     p.add_argument("--infile", default="olink_assay_summary_evidence_inaccuracies.xlsx",
                    help="input assay file name in data folder")
+    p.add_argument("--comparison-universe", choices=("all", "both-platforms"), default="all",
+                   help="comparison set for the enrichment tests")
     args = p.parse_args()
 
     # ----------------------------
@@ -945,6 +947,16 @@ def main():
     corr_positive[df["olink_smpnorm_corr"].isna()] = pd.NA
     df["soma_olink_correlated"] = corr_positive
 
+    # Comparison universe for the enrichment tests. Targets without SomaScan data cannot
+    # carry SomaScan evidence, so keeping them in the comparison set deflates its rates.
+    df_full = df
+    if args.comparison_universe == "both-platforms":
+        keep = df["olink_smpnorm_corr"].notna()
+        df = df[keep]
+        gtex_lookup = gtex_lookup[keep]
+        core_mask = df["core_all_true"]
+        print(f"Comparison universe: measured on both platforms (n = {len(df)})")
+
     # ----------------------------
     # Summarize proportions and perform Fisher's exact test
     # ----------------------------
@@ -1217,9 +1229,12 @@ def main():
     # Sanity checks
     # ----------------------------
     n_core = int(core_mask.sum())
+    n_other = int((~core_mask).sum())
+    expected_other = 2827 if args.comparison_universe == "all" else 1746
     assert n_core == 96, f"Expected 96 core proteins, found {n_core}"
-    assert int((~core_mask).sum()) == 2827, "Expected 2,827 non-core proteins"
-    print(f"Sanity check passed: core n = {n_core}, other n = {int((~core_mask).sum())}")
+    assert n_other == expected_other, f"Expected {expected_other} non-core proteins, found {n_other}"
+    print(f"Sanity check passed: core n = {n_core}, other n = {n_other}")
+    df = df_full
 
     # ----------------------------
     # Save annotated file back to data directory

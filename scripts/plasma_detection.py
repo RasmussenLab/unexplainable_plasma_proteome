@@ -32,6 +32,8 @@ def main():
     ann = pd.read_excel(Path(data_dir) / ANNOTATED)
     prox = ac.load_assay_table(data_dir)[["Assay", "missing_pct"]].drop_duplicates("Assay")
     df = ann.merge(prox, on="Assay", how="left")
+    # Comparison set restricted to targets measured on both platforms.
+    df = df[pd.to_numeric(df["olink_smpnorm_corr"], errors="coerce").notna()]
     is_core = df["core_all_true"].astype(bool)
 
     rows = []

@@ -62,11 +62,13 @@ def main():
 
     rows = []
 
-    print(f"### Core set versus comparison set ({len(df)} targets)")
-    compare(df, "in_core_96", ("Core 96", "Other targets"), "core_96", rows)
-
-    # Restricted to targets with a SomaScan counterpart, so the correlation is evaluable.
+    # Restricted to targets with a SomaScan counterpart: targets measured on only one
+    # platform cannot meet the correlation criterion and so cannot enter the core set.
     soma = df[df["olink_smpnorm_corr"].notna()].copy()
+
+    print(f"### Core set versus comparison set ({len(soma)} targets)")
+    compare(soma, "in_core_96", ("Core 96", "Other targets"), "core_96", rows)
+
     soma["no_soma_olink_corr"] = ~soma["soma_olink_correlated"]
     print(f"\n### Cross-platform correlation ({len(soma)} targets with SomaScan data)")
     compare(soma, "no_soma_olink_corr", ("No correlation", "Correlated"),
@@ -75,10 +77,7 @@ def main():
     pd.DataFrame(rows).to_csv(results_dir / "abundance_and_lod_stats.csv", index=False)
 
     cols = ["Assay", "in_core_96", "soma_olink_correlated"] + [c for _, c, _ in MEASURES]
-    plot_df = df[cols].rename(columns={c: n for n, c, _ in MEASURES})
-    # Blank, not False, where the correlation criterion could not be evaluated.
-    plot_df["soma_olink_correlated"] = plot_df["soma_olink_correlated"].astype(object)
-    plot_df.loc[df["olink_smpnorm_corr"].isna(), "soma_olink_correlated"] = pd.NA
+    plot_df = soma[cols].rename(columns={c: n for n, c, _ in MEASURES})
     plot_df.to_csv(results_dir / "abundance_and_lod.csv", index=False)
 
     print("\nWritten to:")
